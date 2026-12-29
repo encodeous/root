@@ -1,132 +1,104 @@
 # root
 
-[root](https://github.com/encodeous/root) is an abstract I/O-free routing framework inspired by the [Babel Routing Protocol](https://datatracker.ietf.org/doc/html/rfc8966). It provides a high-level framework to design dynamic, fault-tolerant networks.
+Loop-free, I/O-free distance-vector routing, based on
+[Babel](https://datatracker.ietf.org/doc/html/rfc8966) and verified with
+[Verus](https://github.com/verus-lang/verus).
 
-The application is solely responsible for providing I/O and scheduling events, meaning that users of root are free to use any platform, framework, or architecture they desire.
+A `Router` is one node of a network. For each destination it lists every next hop that can't lead
+to a routing loop. You supply the rest:
 
-For a complete example routing application that uses TCP as transport, see `/examples/simple-mesh`.
+| Root | You |
+| --- | --- |
+| learned routes, sequence numbers, expiry | node, link and cost types |
+| which next hops are safe | the cost function |
+| which routes need a newer sequence number | which route to advertise, with any hysteresis |
+| checks on your policy's answers | single path or multipath |
+| | encoding, authentication, transport, timing |
 
-To get started with root, run:
-`cargo add root`, use the `serde` feature for serialization.
+It is `no_std`, has no `unsafe` code and reads no clock.
 
-# Why I/O-free?
-
-root is designed from the ground up to offer a platform, network, and protocol agnostic way to do routing.
-- Compared to traditional implementations that rely on a **specific network stack**, root is able to work for **any situation** where a graph of nodes are joined together with bidirectional links.
-- Decisions about how to physically forward packets are left to the **application**, allowing hybrid routing over **multiple protocols** (i.e routing over IPv4, IPv6, Serial & Bluetooth all at once)
-- An I/O-free implementation allows root to be thoroughly tested, and operate with deterministic state at all times.
-
-For more motivations, you can read [this set of articles](https://sans-io.readthedocs.io/index.html#).
-
-
-# Concepts
-
-root tries its best to abstract the complexity of networking, while maintaining compatibility with low level concepts.
-
-## Templating
-
-When building a routing network using the root framework, the architect can specify a set of pre-defined parameters that defines it.
-
-## The `NodeAddress` type
-
-The NodeAddress is a globally (on each network) unique identifier that is attached to each node.
-
-## The `Link` type
-
-The link type represents a physical bidirectional connection between two nodes. This is not sent to other nodes, and should be unique on each node.
-
-# Example Usage
-
-> [!CAUTION]
-> These examples do not implement MAC, meaning that routes/packets can be forged. The root crate implicitly trusts the authenticity of such packets. 
-
-## Basic Example
-
-To demonstrate the use of the root crate, here is a super simple example where we have 3 nodes, `bob`, `eve`, and `alice`.
-
-We have: `bob <-> eve <-> alice`, but not `bob <-> alice`.
-
-We want the routing system to figure out how to reach `alice` from `bob`
-
-We can start off by defining the routing parameters. This is a compile-time constant shared across all nodes.
+## Policy
 
 ```rust
-use root::framework::RoutingSystem;
-use root::router::NoMACSystem;
+use root::{Policy, Route};
+use std::collections::BTreeMap;
 
-struct SimpleExample {} // just a type to inform root of your network parameters
-impl RoutingSystem for SimpleExample{
-    type NodeAddress = String; // our nodes have string names
-    type Link = i32;
-    type MACSystem = NoMACSystem; // we won't use MAC for this example
+struct Cheapest {
+    costs: BTreeMap<u32, u32>,
 }
-```
 
-Now, for each node, we can create a router:
-```rust
-// we have the following connection: bob <-> eve <-> alice
+impl Policy for Cheapest {
+    type Node = String;
+    type Link = u32;
+    type Cost = u32;
 
-let mut nodes = HashMap::new();
-
-let mut bob = Router::<SimpleExample>::new("bob".to_string());
-bob.links.insert(1, Neighbour::new("eve".to_string()));
-nodes.insert("bob", bob);
-
-let mut eve = Router::<SimpleExample>::new("eve".to_string());
-eve.links.insert(1, Neighbour::new("bob".to_string()));
-eve.links.insert(2, Neighbour::new("alice".to_string()));
-nodes.insert("eve", eve);
-
-let mut alice = Router::<SimpleExample>::new("alice".to_string());
-alice.links.insert(2, Neighbour::new("eve".to_string()));
-nodes.insert("alice", alice);
-```
-
-Now we can let root take over, and have it automatically discover the route.
-
-We simply let root generate routing packets, and simulate sending them to the other nodes. In a real network, these packets need to be serialized and sent over the network.
-
-```rust
-// lets simulate routing!
-
-for step in 0..3 {
-    // collect all of our packets, if any
-    let packets: Vec<OutboundPacket<SimpleExample>> = nodes.iter_mut().flat_map(|(_id, node)| node.outbound_packets.drain(..)).collect();
-
-    for OutboundPacket{link, dest, packet} in packets{
-        // deliver the routing packet. in this simple example, the link isn't really used. in a real network, this link will give us information on how to send the packet
-        if let Some(node) = nodes.get_mut(dest.as_str()){
-            node.handle_packet(&packet, &link, &dest).expect("Failed to handle packet");
-        }
+    /// The cost at the destination itself.
+    fn zero(&self) -> u32 {
+        0
     }
 
-    for node in nodes.values_mut(){
-        node.full_update(); // performs route table calculations, and writes routing updates into outbound_packets
+    /// The cost of a neighbour's route once this link is added.
+    fn extend(&self, link: &u32, cost: &u32) -> Option<u32> {
+        cost.checked_add(*self.costs.get(link)?)
     }
 
-    // lets observe bob's route table:
-    println!("Bob's routes in step {step}:");
-    for (neigh, Route::<SimpleExample>{ metric, next_hop, .. }) in &nodes["bob"].routes{
-        println!(" - {neigh}: metric: {metric}, next_hop: {next_hop}")
+    /// The route to advertise. `current` is the one from before, so that you can stay with it.
+    fn select(
+        &mut self,
+        _destination: &String,
+        _current: Option<usize>,
+        routes: &[Route<u32, u32>],
+    ) -> Option<usize> {
+        (0..routes.len()).min_by_key(|&i| routes[i].cost)
     }
 }
 ```
 
-Here is the output for this example:
+A policy can choose poor routes, but it can't cause a loop.
+
+## Use
+
+| Call | When |
+| --- | --- |
+| `add_link`, `remove_link` | a link comes or goes |
+| `policy_mut`, then `reevaluate` | a link's cost changes |
+| `receive_update`, `receive_request` | a message arrives |
+| `advertise` | regularly, and after changes |
+| `expire` | at `next_expiry` |
+| `next_hops` | a packet needs forwarding |
+
+Send what `advertise` and `receive_request` return.
+
+```sh
+cargo run --example simple      # cheapest path, a lost link, a silent node
+cargo run --example multipath   # hysteresis and several next hops
 ```
-Bob's routes in step 0:
-Bob's routes in step 1:
-- eve: metric: 1, next_hop: eve
-Bob's routes in step 2:
-- eve: metric: 1, next_hop: eve
-- alice: metric: 2, next_hop: eve
-```
-> [!NOTE]  
-> You can try running this example yourself, its files are located in `./examples/super-simple`
 
-## Network Example
+## Requirements
 
-> [!NOTE]  
-> To demonstrate the root crate working over real network connections, a complete example is provided in `./examples/simple-mesh`.
+To rule out loops:
 
-This example uses TCP streams as the transport, and is based on a event/channel pattern.
+- After a restart, treat every connection as a new link: use a new `Link` value at both ends, such as
+  one with a session ID, and ignore anything from the old one.
+- Accept only authentic updates, on the link they were sent over. They may be lost, repeated, late
+  or out of order.
+- Look up `next_hops` for each packet, and refuse packets from unknown links.
+- Keep each packet in one routing table.
+
+Packets already on their way can revisit a node while routes change, so give them a hop limit.
+
+To recover from changes in a network of `n` routers:
+
+- Advertise often enough that routes don't expire.
+- Restart with a `sequence` at least as high as the last one.
+- Allow at least `n - 1` `destinations` and `n - 2` `request_forwards`.
+- Select a route whenever there is one, and never switch to a more expensive one.
+- Over the same link, a cheaper report must not give a more expensive route.
+
+## Proofs
+
+The code is verified against a [model of one router](src/model.rs).
+
+## License
+
+MIT

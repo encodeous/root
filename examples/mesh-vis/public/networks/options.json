@@ -1,8 +1,0 @@
-{
-    "graphs": {
-        "default.yaml": "Simple Weighted Graph",
-        "unweighted.yaml": "Simple Unweighted Graph",
-        "loop.yaml": "Loop Avoidance",
-        "fragile.yaml": "Fragile Network"
-    }
-}
