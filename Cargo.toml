@@ -1,3 +1,6 @@
+[workspace]
+members = ["proofs"]
+
 [package]
 name = "root"
 version = "0.2.0"

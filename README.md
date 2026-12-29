@@ -97,7 +97,9 @@ To recover from changes in a network of `n` routers:
 
 ## Proofs
 
-The code is verified against a [model of one router](src/model.rs).
+The code is verified against a [model of one router](src/model.rs). The crate
+[root-proofs](proofs) proves loop freedom and recovery for whole networks, and lets you prove
+results about your own policy.
 
 ## License
 

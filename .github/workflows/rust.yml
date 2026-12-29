@@ -10,13 +10,30 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build:
-
+  test:
     runs-on: ubuntu-latest
-
     steps:
     - uses: actions/checkout@v4
     - name: Build
-      run: cargo build --verbose
+      run: cargo build --workspace --verbose
     - name: Run tests
-      run: cargo test --verbose
+      run: cargo test --workspace --verbose
+
+  verify:
+    runs-on: ubuntu-latest
+    env:
+      # The release that matches the version of vstd in Cargo.toml.
+      VERUS_VERSION: 0.2026.12.20.7c69201
+      VERUS_SHA256: eadaef1792343e7bb8c220d63411d228d898085f5a66bca79e15754cf443b365
+      RUSTUP_TOOLCHAIN: 1.100.1
+    steps:
+    - uses: actions/checkout@v4
+    - name: Install Verus
+      run: |
+        curl -sSfL -o "$RUNNER_TEMP/verus.zip" "https://github.com/verus-lang/verus/releases/download/release/$VERUS_VERSION/verus-$VERUS_VERSION-x86-linux.zip"
+        echo "$VERUS_SHA256  $RUNNER_TEMP/verus.zip" | sha256sum --check
+        unzip -q "$RUNNER_TEMP/verus.zip" -d "$RUNNER_TEMP"
+        echo "$RUNNER_TEMP/verus-x86-linux" >> "$GITHUB_PATH"
+        rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+    - name: Verify
+      run: cargo verus focus --workspace --examples -- --no-cheating
