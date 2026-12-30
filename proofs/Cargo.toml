@@ -1,8 +1,9 @@
 [package]
 name = "root-proofs"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-license-file = "../LICENSE"
+rust-version = "1.94"
+license = "MIT"
 keywords = ["routing", "verification", "verus"]
 categories = ["network-programming"]
 repository = "https://github.com/encodeous/root"
@@ -10,7 +11,7 @@ readme = "README.md"
 description = "Proofs about networks of routers of the crate root: no loops, and routes that recover"
 
 [dependencies]
-root = { path = "..", version = "0.2.0" }
+root = { path = "..", version = "=0.3.0" }
 vstd = { version = "=0.0.0-2026-12-20-0236", default-features = false, features = ["alloc"] }
 
 [package.metadata.verus]

@@ -158,10 +158,14 @@ impl Network {
         }
     }
 
-    /// Every node advertises, and everything arrives.
+    /// Every node advertises. Then all updates arrive, and then all requests.
     fn rounds(&mut self, count: usize) {
         for _ in 0..count {
-            for packet in self.advertise() {
+            let (updates, requests): (Vec<_>, Vec<_>) = self
+                .advertise()
+                .into_iter()
+                .partition(|packet| matches!(packet.message, Message::Update(_)));
+            for packet in updates.into_iter().chain(requests) {
                 let mut next = Some(packet);
                 while let Some(packet) = next {
                     next = self.deliver(packet);
@@ -286,7 +290,7 @@ fn a_destination_that_is_gone_has_no_route() {
     network.rounds(4);
     assert!([1, 2, 3]
         .iter()
-        .all(|&node| network.route(node, 4).is_none()));
+        .all(|&node| network.routers[&node].next_hops(&4).is_empty()));
 }
 
 #[test]
@@ -348,6 +352,38 @@ fn bad_delivery_makes_no_loop() {
             );
         }
     }
+}
+
+/// Every third update from 3 to 2 comes again two rounds later, when 2 has a newer one.
+#[test]
+fn late_updates_take_no_route_away() {
+    let mut network = Network::new(&[(1, 2, 1), (2, 3, 1), (1, 3, 1)]);
+    network.rounds(3);
+    network.disconnect(2);
+    let mut late = Vec::new();
+    for round in 0..60 {
+        if round % 3 == 0 {
+            let sequence = network.routers[&3].sequence();
+            let update = Update {
+                destination: 3,
+                distance: Some(root::Distance {
+                    sequence,
+                    cost: (0, 0),
+                }),
+            };
+            late.push(network.packet(3, 1, Message::Update(update)));
+        }
+        network.rounds(1);
+        if round % 3 == 2 {
+            for packet in late.drain(..) {
+                network.deliver(packet);
+            }
+        }
+        if round >= enough(3) {
+            assert_eq!(network.route(1, 3), Some((2, 2)));
+        }
+    }
+    assert_eq!(network.routers[&3].sequence(), 1);
 }
 
 /// Node 2 forgets that it was 1's way to 3. Its link to 3 is gone.
@@ -416,6 +452,24 @@ fn a_destination_that_starts_again_is_found() {
 /// How many rounds recovery takes at most, by the proof.
 fn enough(routers: usize) -> usize {
     routers * (routers + 2)
+}
+
+#[test]
+fn numbers_need_room() {
+    for (number, found) in [(u64::MAX - 1, true), (u64::MAX, false)] {
+        let mut network = Network::new(&[(1, 2, 1), (2, 3, 1), (1, 3, 1)]);
+        let router = Router::new(3, number, Cheapest::default(), LIMITS);
+        for name in [1, 2] {
+            network.at(3).remove_link(&name);
+        }
+        network.routers.insert(3, router);
+        network.connect(1, 2, 3, 1);
+        network.connect(2, 1, 3, 1);
+        network.rounds(3);
+        network.disconnect(2);
+        network.rounds(enough(3));
+        assert_eq!(network.route(1, 3).is_some(), found);
+    }
 }
 
 /// Node 1 loses its link to 4. The way around needs a new number, and the request for it has to

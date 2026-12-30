@@ -14,10 +14,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
-    - name: Build
-      run: cargo build --workspace --verbose
+    - name: Check format
+      run: cargo fmt --all --check
+    - name: Lint
+      run: cargo clippy --workspace --all-targets -- -D warnings
     - name: Run tests
       run: cargo test --workspace --verbose
+    - name: Build with the oldest supported Rust
+      run: |
+        rustup toolchain install 1.94.0 --profile minimal
+        cargo +1.94.0 build --workspace --all-targets
 
   verify:
     runs-on: ubuntu-latest

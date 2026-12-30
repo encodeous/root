@@ -62,12 +62,12 @@ pub struct Advertisement<Node, Link, Cost> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Limits {
     /// How many destinations besides itself a router remembers. Updates about others are
-    /// ignored. A destination keeps its place for as long as the router lives. In a network of
-    /// `n` routers, `n - 1` is enough.
+    /// ignored. A destination that was ever advertised keeps its place for as long as the router
+    /// lives. If `n` node names appear in that time, `n - 1` is enough.
     pub destinations: usize,
-    /// [`Request::forwards`] of the requests that this router starts. A request gets to the
-    /// destination if at most this many routers lie on its way. In a network of `n` routers,
-    /// `n - 2` is enough.
+    /// [`Request::forwards`] of the requests that this router starts: how many routers may lie on
+    /// the way to the destination. In a network of `n` routers, `n - 2` is enough. A router whose
+    /// route is new enough already stops the request.
     pub request_forwards: u32,
 }
 

@@ -73,6 +73,8 @@ pub struct Table<L, C> {
     pub selected: Option<Route<L, C>>,
     /// All routes that are safe to use.
     pub hops: Seq<Route<L, C>>,
+    /// Routes that are missing from the hops only because of what was advertised before.
+    pub blocked: Seq<Route<L, C>>,
 }
 
 pub open spec fn started<N, L, C>(node: N, zero: C, sequence: u64, limits: Limits) -> State<
@@ -84,7 +86,13 @@ pub open spec fn started<N, L, C>(node: N, zero: C, sequence: u64, limits: Limit
 }
 
 pub open spec fn empty_table<L, C>() -> Table<L, C> {
-    Table { reports: Map::empty(), best_advertised: None, selected: None, hops: Seq::empty() }
+    Table {
+        reports: Map::empty(),
+        best_advertised: None,
+        selected: None,
+        hops: Seq::empty(),
+        blocked: Seq::empty(),
+    }
 }
 
 // Which routes are safe.
@@ -101,14 +109,18 @@ pub open spec fn total<L, C>(route: Route<L, C>) -> Distance<C> {
 pub type Answers<L, C> = Map<L, Option<C>>;
 
 impl<L, C: Ord> Table<L, C> {
-    /// The policy may select this route: the report beats everything that this router ever
-    /// advertised, and the link makes the cost strictly worse.
-    pub open spec fn selectable(self, answers: Answers<L, C>, route: Route<L, C>) -> bool {
+    /// The policy has a cost for the report of this link, and it is strictly worse.
+    pub open spec fn extended(self, answers: Answers<L, C>, route: Route<L, C>) -> bool {
         &&& self.reports.contains_key(route.link)
         &&& reported(route) == self.reports[route.link].distance
         &&& answers[route.link] == Some(route.cost)
         &&& less(route.reported, route.cost)
-        &&& beats(reported(route), self.best_advertised)
+    }
+
+    /// The policy may select this route: the report beats everything that this router ever
+    /// advertised.
+    pub open spec fn selectable(self, answers: Answers<L, C>, route: Route<L, C>) -> bool {
+        self.extended(answers, route) && beats(reported(route), self.best_advertised)
     }
 
     /// What the router would advertise now to its neighbours.
@@ -124,6 +136,14 @@ impl<L, C: Ord> Table<L, C> {
         self.selectable(answers, route) && beats(reported(route), self.offer())
     }
 
+    /// The report beats the present offer, but not what the router once advertised. A newer
+    /// sequence number helps.
+    pub open spec fn is_blocked(self, answers: Answers<L, C>, route: Route<L, C>) -> bool {
+        &&& self.extended(answers, route)
+        &&& beats(reported(route), self.offer())
+        &&& !beats(reported(route), self.best_advertised)
+    }
+
     /// The selection is one of the selectable routes or none, and the hops are all safe routes.
     pub open spec fn consistent(self, answers: Answers<L, C>) -> bool {
         &&& answers.dom() == self.reports.dom()
@@ -131,6 +151,13 @@ impl<L, C: Ord> Table<L, C> {
         &&& forall|route: Route<L, C>| #[trigger]
             self.hops.contains(route) <==> self.safe(answers, route)
         &&& self.hops.no_duplicates()
+        &&& forall|route: Route<L, C>| #[trigger]
+            self.blocked.contains(route) <==> self.is_blocked(answers, route)
+    }
+
+    /// A router forgets a destination without reports that it never advertised.
+    pub open spec fn is_remembered(self) -> bool {
+        self.reports != Map::<L, Report<C>>::empty() || self.best_advertised is Some
     }
 
     /// A router advertises its offer. It withdraws only what it may have offered before.
@@ -138,13 +165,11 @@ impl<L, C: Ord> Table<L, C> {
         distance == self.offer() && (distance is Some || self.best_advertised is Some)
     }
 
-    /// The report of this link beats the present offer, or there is no offer. But it does not
-    /// beat what the router once advertised. So the hop is missing only because of the past, and
-    /// a newer sequence number brings it back. There is none after the highest.
+    /// The router asks over the links of its blocked routes for the next sequence number. There is
+    /// none after the highest.
     pub open spec fn needs(self, link: L, sequence: u64) -> bool {
-        &&& self.reports.contains_key(link)
-        &&& beats(self.reports[link].distance, self.offer())
-        &&& !beats(self.reports[link].distance, self.best_advertised)
+        &&& exists|i: int|
+            0 <= i < self.blocked.len() && (#[trigger] self.blocked[i]).link == link
         &&& self.best_advertised matches Some(old) && sequence == old.sequence + 1
     }
 
@@ -156,12 +181,18 @@ impl<L, C: Ord> Table<L, C> {
 
     // What an event changes.
 
+    /// An update that is late: over the same link came a newer sequence number.
+    pub open spec fn is_late(self, link: L, distance: Distance<C>) -> bool {
+        self.reports.contains_key(link) && distance.sequence < self.reports[link].distance.sequence
+    }
+
     pub open spec fn next_reports<N>(self, event: Event<N, L, C>) -> Map<L, Report<C>> {
         let old = self.reports;
         match event {
             Event::RemoveLink { link } => old.remove(link),
             Event::Expire { now } => old.filter_keys(|link: L| old[link].expires_at > now),
             Event::ReceiveUpdate { link, update, expires_at } => match update.distance {
+                Some(distance) if self.is_late(link, distance) => old,
                 Some(distance) => old.insert(link, Report { distance, expires_at }),
                 None => old.remove(link),
             },
@@ -193,7 +224,11 @@ pub open spec fn table_step<N, L, C: Ord>(
     &&& if before.reconsiders(event) {
         chosen(destination, before, after)
     } else {
-        after.selected == before.selected && after.hops == before.hops
+        after == Table {
+            reports: after.reports,
+            best_advertised: after.best_advertised,
+            ..before
+        }
     }
 }
 
@@ -242,17 +277,23 @@ impl<N, L, C: Ord> State<N, L, C> {
         &&& request.forwards == self.limits.request_forwards
     }
 
-    /// The router passes a request on along its selected route, unless it came from there or
-    /// the route is new enough already.
+    /// The router passes a request on over its selected route, or over another hop if it came from
+    /// there. It doesn't if the route is new enough already.
     pub open spec fn passes_on(self, link: L, request: Request<N>) -> Option<
         OutgoingRequest<N, L>,
     > {
-        match self.table(request.destination).selected {
+        let table = self.table(request.destination);
+        let others = table.hops.filter(|hop: Route<L, C>| hop.link != link);
+        match table.selected {
             Some(route) if self.links.contains(link) && request.destination != self.node
-                && route.link != link && route.sequence < request.sequence && request.forwards
+                && others.len() > 0 && route.sequence < request.sequence && request.forwards
                 > 0 => Some(
                 OutgoingRequest {
-                    link: route.link,
+                    link: if route.link != link {
+                        route.link
+                    } else {
+                        others[0].link
+                    },
                     request: Request { forwards: (request.forwards - 1) as u32, ..request },
                 },
             ),
@@ -303,14 +344,14 @@ pub open spec fn step<N, L, C: Ord>(
         tables: after.tables,
         ..before
     }
-    &&& forall|d: N| #[trigger]
-        after.tables.contains_key(d) <==> before.tables.contains_key(d) || before.touches(event, d)
-    &&& forall|d: N| #[trigger]
-        after.tables.contains_key(d) ==> if before.touches(event, d) {
-            table_step(d, before.table(d), event, after.tables[d], chosen)
+    &&& forall|d: N|
+        if before.touches(event, d) {
+            table_step(d, before.table(d), event, #[trigger] after.table(d), chosen)
         } else {
-            after.tables[d] == before.tables[d]
+            after.table(d) == before.table(d)
         }
+    &&& forall|d: N| #[trigger]
+        after.tables.contains_key(d) <==> after.table(d).is_remembered()
 }
 
 // What the policy does.
@@ -352,8 +393,8 @@ pub open spec fn points_to<L, C>(
     }
 }
 
-/// The policy chose the route that is selected in `after`. It could see all selectable routes,
-/// and which of them uses the link that was selected before.
+/// The policy chose the route that is selected in `after`. It could see all selectable routes, each
+/// of them once, and which of them uses the link that was selected before.
 #[verifier::prophetic]
 pub open spec fn chosen_by_policy<P: Policy>(
     start: P,
@@ -376,6 +417,7 @@ pub open spec fn chosen_by_policy<P: Policy>(
             &&& answered(*policy, after, answers)
             &&& forall|route: Route<P::Link, P::Cost>| #[trigger]
                 routes@.contains(route) <==> after.selectable(answers, route)
+            &&& routes@.no_duplicates()
             &&& points_to(current, routes@, before.selected)
             &&& call_ensures(P::select, (policy, &destination, current, routes), choice)
             &&& after.selected == match choice {
@@ -415,6 +457,42 @@ pub open spec fn select_keeps<P: Policy>(kept: spec_fn(P) -> bool) -> bool {
             (policy, destination, current, routes),
             choice,
         ) ==> kept(*final(policy))
+}
+
+/// Nothing is left in a table that a router forgets.
+pub proof fn forgetting_loses_nothing<L, C: Ord>(table: Table<L, C>, answers: Answers<L, C>)
+    requires
+        table.consistent(answers),
+        !table.is_remembered(),
+    ensures
+        table == empty_table::<L, C>(),
+{
+    assert(table.hops.len() > 0 ==> table.hops.contains(table.hops[0]));
+    assert(table.blocked.len() > 0 ==> table.blocked.contains(table.blocked[0]));
+    assert(table.hops =~= Seq::empty() && table.blocked =~= Seq::empty());
+}
+
+/// Advertising changes neither the hops nor what is blocked, since every hop beats the offer
+/// already.
+pub proof fn advertising_keeps_hops<L, C: Ord>(table: Table<L, C>, answers: Answers<L, C>)
+    requires
+        obeys_cmp::<C>(),
+        table.consistent(answers),
+    ensures
+        (Table { best_advertised: best(table.best_advertised, table.offer()), ..table }).consistent(
+            answers,
+        ),
+{
+    crate::lemmas::better_is_transitive::<C>();
+    let after = Table { best_advertised: best(table.best_advertised, table.offer()), ..table };
+    assert forall|route: Route<L, C>| #[trigger]
+        after.hops.contains(route) <==> after.safe(answers, route) by {
+        assert(table.hops.contains(route) <==> table.safe(answers, route));
+    }
+    assert forall|route: Route<L, C>| #[trigger]
+        after.blocked.contains(route) <==> after.is_blocked(answers, route) by {
+        assert(table.blocked.contains(route) <==> table.is_blocked(answers, route));
+    }
 }
 
 } // verus!

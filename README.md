@@ -4,8 +4,8 @@ Loop-free, I/O-free distance-vector routing, based on
 [Babel](https://datatracker.ietf.org/doc/html/rfc8966) and verified with
 [Verus](https://github.com/verus-lang/verus).
 
-A `Router` is one node of a network. For each destination it lists every next hop that can't lead
-to a routing loop. You supply the rest:
+A `Router` is one node of a network. For each destination it lists the next hops that it knows to
+be free of routing loops. You supply the rest:
 
 | Root | You |
 | --- | --- |
@@ -15,7 +15,7 @@ to a routing loop. You supply the rest:
 | checks on your policy's answers | single path or multipath |
 | | encoding, authentication, transport, timing |
 
-It is `no_std`, has no `unsafe` code and reads no clock.
+It is `no_std` with `alloc`, has no `unsafe` code and reads no clock.
 
 ## Policy
 
@@ -54,7 +54,8 @@ impl Policy for Cheapest {
 }
 ```
 
-A policy can choose poor routes, but it can't cause a loop.
+A policy can choose poor routes, but it can't cause a loop as long as it keeps to the first rule
+below.
 
 ## Use
 
@@ -78,8 +79,10 @@ cargo run --example multipath   # hysteresis and several next hops
 
 To rule out loops:
 
-- After a restart, treat every connection as a new link: use a new `Link` value at both ends, such as
-  one with a session ID, and ignore anything from the old one.
+- Order costs the same way at all routers. Stored nodes, links and costs never change their value.
+- Let a `Link` value stand for one connection to one neighbour. Use a new one at both ends, such as
+  one with a session ID, when it leads elsewhere or either end restarts.
+- After a restart, send nothing that was made before it.
 - Accept only authentic updates, on the link they were sent over. They may be lost, repeated, late
   or out of order.
 - Look up `next_hops` for each packet, and refuse packets from unknown links.
@@ -87,19 +90,25 @@ To rule out loops:
 
 Packets already on their way can revisit a node while routes change, so give them a hop limit.
 
-To recover from changes in a network of `n` routers:
+To recover from changes, with `n` counting every node name that appears while a router lives:
 
-- Advertise often enough that routes don't expire.
-- Restart with a `sequence` at least as high as the last one.
+- Remove a link at both ends if it doesn't work both ways.
+- Advertise often enough that routes don't expire, and soon after a change, with a minimum pause.
+- Get updates and requests across. Repeating them is harmless.
+- Restart with a `sequence` at least as high as the last one, and start far below `u64::MAX`.
 - Allow at least `n - 1` `destinations` and `n - 2` `request_forwards`.
 - Select a route whenever there is one, and never switch to a more expensive one.
 - Over the same link, a cheaper report must not give a more expensive route.
+- Have a cost for every route that a neighbour may choose, not only for the cheapest.
 
 ## Proofs
 
 The code is verified against a [model of one router](src/model.rs). The crate
 [root-proofs](proofs) proves loop freedom and recovery for whole networks, and lets you prove
 results about your own policy.
+
+Both crates depend on one exact version of `vstd`, so they can't be combined with a crate that needs
+another one.
 
 ## License
 

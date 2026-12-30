@@ -34,14 +34,16 @@ pub enum Event<N, L, C> {
 ///
 /// Packets never go in a circle if every caller in the network keeps to this:
 ///
-/// 1. **Restart.** A router forgets everything when it is dropped. The next one needs new
-///    names for all links, at both ends: the neighbours remove the old link and add a new one.
-/// 2. **Updates** arrive as they were sent, over the link that they were sent over. They may
-///    be lost, repeated, late or in another order. Nothing that was sent over an old link counts
-///    for a new one.
-/// 3. **Packets** go only over the present `next_hops`. Look them up when the packet leaves.
+/// 1. **Costs.** All routers order costs the same way, and no stored value changes, see
+///    [`Policy`].
+/// 2. **Links.** A name stands for one connection to one neighbour. When it leads elsewhere or
+///    either end starts again, both ends remove it and add one with a new name.
+/// 3. **Restart.** Nothing that was made before a restart is sent after it.
+/// 4. **Updates** arrive as they were sent, over the link that they were sent over. They may
+///    be lost, repeated, late or in another order.
+/// 5. **Packets** go only over the present `next_hops`. Look them up when the packet leaves.
 ///    Refuse packets that arrive over a link that the router does not have.
-/// 4. **One table.** A packet stays in one routing table. If a node takes part in several,
+/// 6. **One table.** A packet stays in one routing table. If a node takes part in several,
 ///    with one `Router` for each, a packet doesn't change between them on its way.
 ///
 /// This is about the routes at one moment. While they change, a packet on its way can meet a
@@ -79,7 +81,9 @@ impl<P: Policy> Router<P> {
         &&& lawful_types::<P>()
         &&& btree_map_inv(&self.tables)
         &&& !self.tables@.contains_key(self.node)
-        &&& forall|d: P::Node| #[trigger] self.tables@.contains_key(d) ==> self.tables@[d].ok()
+        &&& forall|d: P::Node| #[trigger]
+            self.tables@.contains_key(d) ==> self.tables@[d].ok()
+                && self.tables@[d]@.is_remembered()
     }
 
     pub closed spec fn spec_policy(self) -> P {
@@ -105,8 +109,9 @@ impl<P: Policy> Router<P> {
     ///
     /// `node` is this router's own name as a destination. `sequence` is its first sequence
     /// number. Any number is safe, but after a restart it should be at least as high as the
-    /// last [`sequence`](Self::sequence). With a lower one the others find no route to this
-    /// router until it has caught up, and it only goes up by one for each request.
+    /// last [`sequence`](Self::sequence). Routers that advertised a higher one accept no route to
+    /// this router until it has caught up, and it only goes up by one for each request. Start far
+    /// below `u64::MAX`, since there is no number after it.
     pub fn new(node: P::Node, sequence: u64, policy: P, limits: Limits) -> (router: Self)
         requires
             lawful_types::<P>(),
@@ -156,12 +161,13 @@ impl<P: Policy> Router<P> {
 
     /// Takes in an [`Update`] that arrived over `link`.
     ///
-    /// The route counts until [`expire`](Self::expire) is called with a time of at least
+    /// The report counts until [`expire`](Self::expire) is called with a time of at least
     /// `expires_at`, or until the next update replaces it. The unit of time is up to the
-    /// caller. `u64::MAX` is as good as never.
+    /// caller.
     ///
     /// The update is ignored if the router doesn't have the link, if it is about the router
-    /// itself, or if it is about a new destination and [`Limits::destinations`] is reached.
+    /// itself, or if it is about a new destination and [`Limits::destinations`] is reached. It
+    /// is also ignored if it is late: the report over this link has a higher sequence number.
     pub fn receive_update(
         &mut self,
         link: &P::Link,
@@ -180,7 +186,8 @@ impl<P: Policy> Router<P> {
     }
 
     /// Takes in a [`Request`] that arrived over `link`. Returns the request to pass on, if
-    /// there is one.
+    /// there is one. It goes on over the selected route, or over another hop if it came from
+    /// there.
     ///
     /// If the request is for this router, its sequence number goes up by one at most, however
     /// high the number asked for. The next [`advertise`](Self::advertise) tells the others.
@@ -201,11 +208,25 @@ impl<P: Policy> Router<P> {
             copies_are_equal::<P>();
         }
         let mut next = copy(request);
-        let pass_on = match self.selected(&request.destination) {
-            Some(route) if self.has_link(link) && route.link != *link && route.sequence
-                < request.sequence && request.forwards > 0 => {
+        let hops = self.next_hops(&request.destination);
+        let mut rest = hops.iter();
+        let other = rest.find(
+            |hop: &&Route<P::Link, P::Cost>| -> (r: bool)
+                ensures
+                    r == (hop.link != *link),
+                { hop.link != *link },
+        );
+        proof {
+            let seen = hops.len() - rest.remaining().len();
+            let i = if other is Some { seen - 1 } else { seen };
+            first_kept(hops@, |hop: Route<P::Link, P::Cost>| hop.link != link, i);
+        }
+        let pass_on = match (self.selected(&request.destination), other) {
+            (Some(route), Some(other)) if self.has_link(link) && route.sequence < request.sequence
+                && request.forwards > 0 => {
                 next.forwards -= 1;
-                Some(OutgoingRequest { link: copy(&route.link), request: next })
+                let way = if route.link != *link { route } else { other };
+                Some(OutgoingRequest { link: copy(&way.link), request: next })
             },
             _ => None,
         };
@@ -213,7 +234,7 @@ impl<P: Policy> Router<P> {
         pass_on
     }
 
-    /// Drops all routes whose `expires_at` is `now` or earlier.
+    /// Drops all reports whose `expires_at` is `now` or earlier.
     pub fn expire(&mut self, now: u64)
         requires
             old(self).valid(),
@@ -223,7 +244,7 @@ impl<P: Policy> Router<P> {
         self.turn(Event::Expire { now });
     }
 
-    /// When the next route expires. `None`: there are no routes.
+    /// When the next report expires, also one that makes no route. `None`: there are no reports.
     pub fn next_expiry(&self) -> (r: Option<u64>)
         requires
             self.valid(),
@@ -261,7 +282,7 @@ impl<P: Policy> Router<P> {
     }
 
     /// Returns the whole table for the neighbours. It also asks for a newer sequence number
-    /// where a hop is missing only because this router once advertised a better distance.
+    /// where a usable route is no hop only because this router once advertised a better distance.
     ///
     /// Call it often enough that the routes of the neighbours don't expire, and whenever
     /// something has changed that they should know soon. Not sending something is the same as
@@ -316,8 +337,8 @@ impl<P: Policy> Router<P> {
     /// once, or changing between them, can't cause a loop.
     ///
     /// They are in no useful order. The selected route is one of them. Without a selected
-    /// route there can still be hops: no neighbour is told about them, so they only serve
-    /// packets that start at this node.
+    /// route there can still be hops, for the packets of this node. Neighbours are not offered
+    /// them, but may send packets until they have heard of it.
     pub fn next_hops(&self, destination: &P::Node) -> (hops: &[Route<P::Link, P::Cost>])
         requires
             self.valid(),
@@ -346,8 +367,8 @@ impl<P: Policy> Router<P> {
         self.tables.get(destination)?.selected.as_ref()
     }
 
-    /// The best distance that this router ever advertised for this destination. Only reports
-    /// that beat it are safe. It shows why a route is missing from the
+    /// The best distance that this router ever advertised for this destination, `None` for the
+    /// router itself. Only reports that beat it and the present offer make
     /// [`next_hops`](Self::next_hops).
     pub fn best_advertised(&self, destination: &P::Node) -> (best: Option<&Distance<P::Cost>>)
         requires
@@ -361,8 +382,8 @@ impl<P: Policy> Router<P> {
         self.tables.get(destination)?.best_advertised.as_ref()
     }
 
-    /// All destinations that the router remembers, also those without a route now. The
-    /// router itself is not among them.
+    /// All destinations that the router remembers: those with a report, and those that it ever
+    /// advertised. The router itself is not among them.
     pub fn destinations(&self) -> (all: Vec<&P::Node>)
         requires
             self.valid(),
@@ -411,7 +432,8 @@ impl<P: Policy> Router<P> {
     }
 
     /// Changes the policy. Call [`reevaluate`](Self::reevaluate) afterwards if its answers
-    /// may be different now. Until then the router goes by the old ones, which is still safe.
+    /// may be different now. Until then each destination keeps the old ones, or gets new ones
+    /// when something about it changes. Both are safe.
     pub fn policy_mut(&mut self) -> (policy: &mut P)
         requires
             old(self).valid(),
@@ -493,7 +515,7 @@ impl<P: Policy> Router<P> {
             core::mem::swap(&mut links, &mut self.links);
             self.links = filtered(
                 links,
-                |l: &P::Link| -> (r: bool)
+                &|l: &P::Link| -> (r: bool)
                     ensures
                         r == (*l != *link),
                     { *l != *link },
@@ -512,34 +534,47 @@ impl<P: Policy> Router<P> {
                 forall|d: P::Node| #[trigger] all.contains(d) <==> before.touches(event, d),
                 *self == (Router { tables: self.tables, policy: self.policy, ..middle }),
                 btree_map_inv(&self.tables),
-                self.tables@.dom() == middle.tables@.dom(),
                 only_selected(old(self).policy, self.policy),
                 n == 0 || event is Advertise ==> self.policy == old(self).policy,
                 forall|d: P::Node| #[trigger]
-                    middle.tables@.contains_key(d) ==> if all.take(n).contains(d) {
-                        &&& self.tables@[d].ok()
+                    self.tables@.contains_key(d) ==> middle.tables@.contains_key(d)
+                        && self.tables@[d].ok(),
+                forall|d: P::Node|
+                    if all.take(n).contains(d) {
                         &&& table_step(
                             d,
                             before.table(d),
                             event,
-                            self.tables@[d]@,
+                            #[trigger] self@.table(d),
                             choices(old(self).policy),
                         )
+                        &&& self.tables@.contains_key(d) <==> self@.table(d).is_remembered()
                     } else {
-                        self.tables@[d] == middle.tables@[d]
+                        &&& self.tables@.contains_key(d) == middle.tables@.contains_key(d)
+                        &&& self@.table(d) == before.table(d)
                     },
         {
             assert(all.take(n + 1) =~= all.take(n).push(node));
             assert(all.contains(all[n]));
+            let ghost last = *self;
             if let Some(table) = self.tables.get_mut(&node) {
                 table.turn(&node, &event, &mut self.policy);
+                if !table.is_remembered() {
+                    self.tables.remove(&node);
+                }
             }
-            assert(self.tables@.dom() =~= middle.tables@.dom());
             proof {
+                assert(before.table(node) == last@.table(node));
+                assert forall|d: P::Node| d != node implies #[trigger] self@.table(d) == last@.table(
+                    d,
+                ) by {
+                    assert(self.tables@.contains_key(d) == last.tables@.contains_key(d));
+                }
                 n = n + 1;
             }
         }
         assert(all.take(n) =~= all);
+        assert(step(before, event, self@, choices(old(self).policy)));
     }
 }
 

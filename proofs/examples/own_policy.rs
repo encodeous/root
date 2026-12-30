@@ -7,9 +7,9 @@ use root::{model::*, Advertisement};
 use root::{Limits, Policy, Route, Router};
 #[cfg(verus_keep_ghost)]
 use root_proofs::{loop_free::*, network::*, recovery::*};
+use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::{laws_cmp::*, laws_eq::*};
-use vstd::prelude::*;
 
 verus! {
 

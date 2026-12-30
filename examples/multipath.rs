@@ -69,8 +69,10 @@ impl Spread {
         }
     }
 
-    /// All packets of a flow take the same hop, so that they stay in order.
-    fn hop(&self, flow: usize) -> Option<Link> {
+    /// The packets of a flow take the same hop as long as the hops in use stay the same. Look up
+    /// `hops` anew for each packet.
+    fn hop(&mut self, hops: &[Route<Link, (u32, u32)>], flow: usize) -> Option<Link> {
+        self.update(hops);
         self.in_use.get(flow % self.in_use.len().max(1)).copied()
     }
 }
@@ -111,8 +113,8 @@ fn main() {
         router.policy_mut().costs.insert(1, cost);
         router.reevaluate();
         let selected = router.selected(&"there").unwrap();
-        spread.update(router.next_hops(&"there"));
-        let flows: Vec<Link> = (0..4).filter_map(|flow| spread.hop(flow)).collect();
+        let hops = router.next_hops(&"there");
+        let flows: Vec<Link> = (0..4).filter_map(|flow| spread.hop(hops, flow)).collect();
         println!(
             "Link 1 costs {cost}: advertised is link {} at {}, four flows take links {flows:?}",
             selected.link, selected.cost.0

@@ -1,7 +1,7 @@
 //! Loop-free, I/O-free distance-vector routing, after Babel (RFC 8966).
 //!
-//! A [`Router`] is one node of a network. For each destination it lists every next hop that
-//! can't lead to a routing loop. A [`Policy`] supplies the types, the cost function and the
+//! A [`Router`] is one node of a network. For each destination it lists the next hops that it
+//! knows to be free of routing loops. A [`Policy`] supplies the types, the cost function and the
 //! choice of route. Encoding, transport and timing are up to the caller.
 //!
 //! ```
@@ -50,7 +50,8 @@
 //! assert!(bob.next_hops(&"alice").is_empty());
 //! ```
 //!
-//! See [`Router`] for what the caller has to do to rule out loops.
+//! See [`Router`] for what the caller has to do to rule out loops, and [`Policy`] for what makes a
+//! good policy.
 #![no_std]
 #![forbid(unsafe_code)]
 // Proofs speak about the items of a list by their index.
@@ -60,7 +61,7 @@ extern crate alloc;
 
 mod destination;
 #[cfg(verus_keep_ghost)]
-pub mod lemmas;
+mod lemmas;
 #[cfg(verus_keep_ghost)]
 pub mod model;
 mod policy;

@@ -8,6 +8,8 @@ struct Scripted {
     adds: i64,
     /// None: the cheapest route.
     choice: Option<Option<usize>>,
+    /// A link without a cost.
+    refused: Option<u32>,
     /// What `select` saw last.
     current: Option<u32>,
 }
@@ -21,8 +23,9 @@ impl Policy for Scripted {
         0
     }
 
-    fn extend(&self, _: &u32, cost: &i64) -> Option<i64> {
+    fn extend(&self, link: &u32, cost: &i64) -> Option<i64> {
         cost.checked_add(self.adds)
+            .filter(|_| self.refused != Some(*link))
     }
 
     fn select(
@@ -163,6 +166,80 @@ fn a_hop_that_is_missing_only_because_of_the_past_is_asked_for() {
 }
 
 #[test]
+fn nothing_is_asked_over_a_link_that_the_policy_refuses() {
+    let mut a = router(0);
+    a.receive_update(&1, update('d', 0, 1), NEVER);
+    a.advertise();
+    a.remove_link(&1);
+    a.policy_mut().refused = Some(2);
+    a.receive_update(&2, update('d', 0, 4), NEVER);
+    assert!(a.advertise().requests.is_empty());
+    a.policy_mut().refused = None;
+    a.reevaluate();
+    assert_eq!(a.advertise().requests.len(), 1);
+}
+
+#[test]
+fn a_late_update_changes_nothing() {
+    let mut a = router(0);
+    a.receive_update(&1, update('d', 7, 4), 100);
+    a.advertise();
+    a.receive_update(&1, update('d', 6, 1), 200);
+    assert_eq!(a.selected(&'d').unwrap().sequence, 7);
+    assert_eq!(a.next_expiry(), Some(100));
+    // Other links have their own reports.
+    a.receive_update(&2, update('d', 6, 1), 200);
+    assert_eq!(a.next_expiry(), Some(100));
+    a.expire(100);
+    assert_eq!(a.next_expiry(), Some(200));
+}
+
+#[test]
+fn a_lower_number_counts_after_a_restart() {
+    let mut a = router(0);
+    a.receive_update(&1, update('d', 9, 0), NEVER);
+    // Not advertised yet, so nothing stands against the lower number over a new link.
+    a.remove_link(&1);
+    a.add_link(3);
+    a.receive_update(&3, update('d', 0, 0), NEVER);
+    assert_eq!(links(&a, 'd'), [3]);
+    a.receive_update(&3, withdrawal('d'), NEVER);
+    a.receive_update(&3, update('d', 0, 0), NEVER);
+    assert_eq!(links(&a, 'd'), [3]);
+}
+
+#[test]
+fn links_come_once_and_go() {
+    let mut a = router(0);
+    a.add_link(1);
+    a.receive_update(&1, update('d', 0, 4), NEVER);
+    a.add_link(1);
+    assert_eq!(links(&a, 'd'), [1]);
+    a.remove_link(&1);
+    assert!(!a.has_link(&1) && a.has_link(&2));
+    assert!(links(&a, 'd').is_empty() && a.next_expiry().is_none());
+    a.receive_update(&1, update('d', 0, 4), NEVER);
+    assert!(links(&a, 'd').is_empty());
+}
+
+#[test]
+fn only_what_was_advertised_keeps_its_place() {
+    let mut a = router(0);
+    a.receive_update(&1, update('d', 0, 4), NEVER);
+    a.advertise();
+    a.receive_update(&1, update('e', 0, 4), 50);
+    a.expire(50);
+    assert_eq!(a.destinations(), [&'d']);
+    a.receive_update(&1, update('f', 0, 4), NEVER);
+    assert_eq!(links(&a, 'f'), [1]);
+    a.receive_update(&1, withdrawal('f'), NEVER);
+    a.receive_update(&1, update('g', 0, 4), NEVER);
+    a.remove_link(&1);
+    assert_eq!(a.destinations(), [&'d']);
+    assert!(a.best_advertised(&'d').is_some());
+}
+
+#[test]
 fn a_policy_that_answers_nonsense_only_loses_routes() {
     let mut a = router(0);
     a.receive_update(&1, update('d', 0, 4), NEVER);
@@ -271,6 +348,17 @@ fn a_request_follows_the_selected_route() {
     assert_eq!(a.receive_request(&2, &request(4, 0)), None);
     assert_eq!(a.receive_request(&2, &request(3, 2)), None);
     assert_eq!(a.receive_request(&1, &request(4, 2)), None);
+    // Another hop helps with the last one.
+    a.receive_update(&2, update('d', 3, 4), NEVER);
+    assert_eq!(a.selected(&'d').unwrap().link, 1);
+    let around = Some(OutgoingRequest {
+        link: 2,
+        request: request(4, 1),
+    });
+    assert_eq!(a.receive_request(&1, &request(4, 2)), around);
+    assert_eq!(a.receive_request(&1, &request(4, 0)), None);
+    assert_eq!(a.receive_request(&2, &request(4, 2)), passed);
+    assert_eq!(a.receive_request(&9, &request(4, 2)), None); // no such link
 }
 
 #[test]

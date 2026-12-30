@@ -25,6 +25,7 @@ pub struct Destination<P: Policy> {
     pub best_advertised: Option<Distance<P::Cost>>,
     pub selected: Option<Route<P::Link, P::Cost>>,
     pub hops: Vec<Route<P::Link, P::Cost>>,
+    pub blocked: Vec<Route<P::Link, P::Cost>>,
 }
 
 #[cfg(verus_keep_ghost)]
@@ -37,6 +38,7 @@ impl<P: Policy> View for Destination<P> {
             best_advertised: self.best_advertised,
             selected: self.selected,
             hops: self.hops@,
+            blocked: self.blocked@,
         }
     }
 }
@@ -81,7 +83,7 @@ fn does_beat<C: Ord>(sequence: u64, cost: &C, than: &Option<Distance<C>>) -> (r:
 }
 
 /// The items that `keep` wants.
-pub fn filtered<T, F: Fn(&T) -> bool>(items: Vec<T>, keep: F) -> (r: Vec<T>)
+pub fn filtered<T, F: Fn(&T) -> bool>(items: Vec<T>, keep: &F) -> (r: Vec<T>)
     requires
         forall|item: &T| call_requires(keep, (item,)),
     ensures
@@ -142,7 +144,26 @@ impl<P: Policy> Destination<P> {
             best_advertised: None,
             selected: None,
             hops: Vec::new(),
+            blocked: Vec::new(),
         }
+    }
+
+    pub fn is_remembered(&self) -> (r: bool)
+        requires
+            self.ok(),
+        ensures
+            r == self@.is_remembered(),
+            !r ==> self@ == empty_table::<P::Link, P::Cost>(),
+    {
+        proof {
+            let (_, answers) = choose|policy: P, answers: Answers<P::Link, P::Cost>| #[trigger]
+                answered(policy, self@, answers);
+            assert(self.reports.len() > 0 ==> self@.reports.contains_key(self.reports@.last().0));
+            if !self@.is_remembered() {
+                forgetting_loses_nothing(self@, answers);
+            }
+        }
+        !self.reports.is_empty() || self.best_advertised.is_some()
     }
 
     /// What the router would advertise now.
@@ -201,16 +222,20 @@ impl<P: Policy> Destination<P> {
                 it.index() == n,
                 *self == (Destination { reports: self.reports, ..*old(self) }),
                 distinct(self.reports@),
-                by_key(self.reports@) == match new {
-                    Some((link, _)) => seen(n).next_reports(*event).remove(link),
-                    None => seen(n).next_reports(*event),
+                by_key(self.reports@) == if new is Some {
+                    seen(n).reports
+                } else {
+                    seen(n).next_reports(*event)
                 },
-                new matches Some((link, report)) ==> event matches Event::ReceiveUpdate {
-                    link: from,
-                    update,
-                    expires_at,
-                } && link == from && update.distance == Some(report.distance) && report.expires_at
-                    == expires_at,
+                new == match *event {
+                    Event::ReceiveUpdate { link, update, expires_at } if !seen(
+                        n,
+                    ).reports.contains_key(link) => match update.distance {
+                        Some(distance) => Some((link, Report { distance, expires_at })),
+                        None => None,
+                    },
+                    _ => None,
+                },
                 changed == seen(n).reconsiders(*event),
         {
             let is_over = match event {
@@ -223,17 +248,19 @@ impl<P: Policy> Destination<P> {
             } else {
                 changed = true;
                 if let Some(new) = new.take() {
-                    self.reports.push(new);
+                    let is_late = new.1.distance.sequence < item.1.distance.sequence;
+                    self.reports.push(if is_late { item } else { new });
                 }
             }
             proof {
                 next_item(all, n);
                 let (last, now) = (seen(n), seen(n + 1));
-                assert(by_key(self.reports@) =~= match new {
-                    Some((link, _)) => now.next_reports(*event).remove(link),
-                    None => now.next_reports(*event),
-                });
                 assert(last.reports =~= now.reports.remove(item.0));
+                assert(by_key(self.reports@) =~= if new is Some {
+                    now.reports
+                } else {
+                    now.next_reports(*event)
+                });
                 assert(event is ReceiveUpdate || last.next_reports(*event) =~= now.next_reports(
                     *event,
                 ).remove(item.0));
@@ -302,8 +329,7 @@ impl<P: Policy> Destination<P> {
         r
     }
 
-    /// Writes down what to send about this destination. Requests go over every link whose report
-    /// beats the offer, but not what was once advertised.
+    /// Writes down what to send about this destination.
     #[verifier::loop_isolation(false)]
     pub fn tell(
         &self,
@@ -314,7 +340,6 @@ impl<P: Policy> Destination<P> {
     )
         requires
             lawful_types::<P>(),
-            distinct(self.reports@),
         ensures
             forall|u: Update<P::Node, P::Cost>| #[trigger]
                 final(updates)@.contains(u) <==> old(updates)@.contains(u) || (u.destination
@@ -328,35 +353,24 @@ impl<P: Policy> Destination<P> {
         if distance.is_some() || self.best_advertised.is_some() {
             updates.push(Update { destination: copy(node), distance });
         }
-        let offer = self.offer();
         let Some(best) = &self.best_advertised else {
             return ;
         };
-        let ghost seen = |n: int| Table { reports: by_key(self.reports@.take(n)), ..self@ };
-        for i in 0..self.reports.len()
-            invariant
-                distinct(self.reports@.take(i as int)),
-                forall|r: OutgoingRequest<P::Node, P::Link>| #[trigger]
-                    requests@.contains(r) <==> old(requests)@.contains(r) || (
-                    r.request.destination == *node && r.request.forwards == request_forwards
-                        && seen(i as int).needs(r.link, r.request.sequence)),
-        {
-            proof {
-                next_item(self.reports@, i as int);
-            }
-            let (link, report) = &self.reports[i];
-            let distance = &report.distance;
-            if does_beat(distance.sequence, &distance.cost, &offer) && !does_beat(
-                distance.sequence,
-                &distance.cost,
-                &self.best_advertised,
-            ) && best.sequence < u64::MAX {
+        assert(self@.blocked == self.blocked@);
+        if best.sequence < u64::MAX {
+            for i in 0..self.blocked.len()
+                invariant
+                    forall|r: OutgoingRequest<P::Node, P::Link>| #[trigger]
+                        requests@.contains(r) <==> old(requests)@.contains(r) || (
+                        r.request.destination == *node && r.request.forwards == request_forwards
+                            && r.request.sequence == best.sequence + 1 && exists|j: int|
+                            0 <= j < i && (#[trigger] self.blocked@[j]).link == r.link),
+            {
                 let (destination, sequence) = (copy(node), best.sequence + 1);
                 let request = Request { destination, sequence, forwards: request_forwards };
-                requests.push(OutgoingRequest { link: copy(link), request });
+                requests.push(OutgoingRequest { link: copy(&self.blocked[i].link), request });
             }
         }
-        assert(self.reports@.take(self.reports.len() as int) =~= self.reports@);
     }
 
     /// Asks the policy again: first for the cost of each route, then for the selection.
@@ -372,6 +386,7 @@ impl<P: Policy> Destination<P> {
             only_selected(*old(policy), *final(policy)),
     {
         let mut routes: Vec<Route<P::Link, P::Cost>> = Vec::new();
+        let mut others: Vec<Route<P::Link, P::Cost>> = Vec::new();
         let mut current = None;
         let ghost mut answers: Answers<P::Link, P::Cost> = Map::empty();
         let ghost before = self@;
@@ -395,6 +410,9 @@ impl<P: Policy> Destination<P> {
                 forall|route: Route<P::Link, P::Cost>| #[trigger]
                     routes@.contains(route) <==> seen(i as int).selectable(answers, route),
                 routes@.no_duplicates(),
+                forall|route: Route<P::Link, P::Cost>| #[trigger]
+                    others@.contains(route) <==> seen(i as int).extended(answers, route)
+                        && !beats(reported(route), before.best_advertised),
                 points_to(current, routes@, before.selected),
         {
             let (link, report) = &self.reports[i];
@@ -406,14 +424,20 @@ impl<P: Policy> Destination<P> {
                 assert(answers.dom() =~= seen(i + 1).reports.dom());
             }
             if let Some(cost) = answer {
-                if is_less(reported, &cost) && does_beat(sequence, reported, &self.best_advertised) {
-                    if let Some(selected) = &self.selected {
-                        if selected.link == *link {
-                            current = Some(routes.len());
-                        }
-                    }
+                if is_less(reported, &cost) {
+                    let is_better = does_beat(sequence, reported, &self.best_advertised);
                     let (link, reported) = (copy(link), copy(reported));
-                    routes.push(Route { link, sequence, reported, cost });
+                    let route = Route { link, sequence, reported, cost };
+                    if is_better {
+                        if let Some(selected) = &self.selected {
+                            if selected.link == route.link {
+                                current = Some(routes.len());
+                            }
+                        }
+                        routes.push(route);
+                    } else {
+                        others.push(route);
+                    }
                 }
             }
         }
@@ -423,21 +447,27 @@ impl<P: Policy> Destination<P> {
             _ => None,
         };
         let offer = self.offer();
-        self.hops = filtered(
-            routes,
-            |route: &Route<P::Link, P::Cost>| -> (r: bool)
-                requires
-                    lawful_types::<P>(),
-                ensures
-                    r == beats(reported(*route), offer),
-                { does_beat(route.sequence, &route.reported, &offer) },
-        );
+        let beats_offer = |route: &Route<P::Link, P::Cost>| -> (r: bool)
+            requires
+                lawful_types::<P>(),
+            ensures
+                r == beats(reported(*route), offer),
+            { does_beat(route.sequence, &route.reported, &offer) };
+        self.hops = filtered(routes, &beats_offer);
+        self.blocked = filtered(others, &beats_offer);
         proof {
             assert(self.reports@.take(self.reports.len() as int) =~= self.reports@);
             assert(self@.selected matches Some(route) ==> routes@.contains(route));
             assert forall|route: Route<P::Link, P::Cost>| #[trigger]
                 self.hops@.contains(route) <==> self@.safe(answers, route) by {
                 assert(routes@.contains(route) <==> before.selectable(answers, route));
+            }
+            assert forall|route: Route<P::Link, P::Cost>| #[trigger]
+                self.blocked@.contains(route) <==> self@.is_blocked(answers, route) by {
+                assert(others@.contains(route) <==> before.extended(answers, route) && !beats(
+                    reported(route),
+                    before.best_advertised,
+                ));
             }
             assert(answered(*old(policy), self@, answers));
         }

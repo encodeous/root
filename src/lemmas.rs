@@ -1,4 +1,4 @@
-//! What the verification of the code needs to know about lists.
+//! What the verification of the code needs to know about lists, copies and orders.
 use crate::model::*;
 use crate::{Distance, Policy, Request, Route};
 use vstd::laws_cmp::*;
@@ -65,6 +65,24 @@ pub broadcast proof fn no_duplicates_push<T>(items: Seq<T>, item: T)
 {
 }
 
+/// The first item that is kept.
+pub proof fn first_kept<T>(items: Seq<T>, keep: spec_fn(T) -> bool, i: int)
+    requires
+        0 <= i <= items.len(),
+        forall|j: int| 0 <= j < i ==> !keep(#[trigger] items[j]),
+        i < items.len() ==> keep(items[i]),
+    ensures
+        items.filter(keep).len() > 0 <==> i < items.len(),
+        i < items.len() ==> items.filter(keep)[0] == items[i],
+    decreases items.len(),
+{
+    reveal(Seq::filter);
+    if items.len() > 0 {
+        let n = items.len() - 1;
+        first_kept(items.drop_last(), keep, if i < n { i } else { n });
+    }
+}
+
 /// What is made of the caller's types can be copied as well.
 pub proof fn copies_are_equal<P: Policy>()
     requires
@@ -85,25 +103,6 @@ pub proof fn copies_are_equal<P: Policy>()
     assert forall|a: Route<P::Link, P::Cost>, b: Route<P::Link, P::Cost>| #[trigger]
         cloned(a, b) implies a == b by {
         assert(cloned(a.link, b.link) && cloned(a.reported, b.reported) && cloned(a.cost, b.cost));
-    }
-}
-
-
-/// Advertising takes no hop away, since every hop beats the offer already.
-pub proof fn advertising_keeps_hops<L, C: Ord>(table: Table<L, C>, answers: Answers<L, C>)
-    requires
-        obeys_cmp::<C>(),
-        table.consistent(answers),
-    ensures
-        (Table { best_advertised: best(table.best_advertised, table.offer()), ..table }).consistent(
-            answers,
-        ),
-{
-    better_is_transitive::<C>();
-    let after = Table { best_advertised: best(table.best_advertised, table.offer()), ..table };
-    assert forall|route: Route<L, C>| #[trigger]
-        after.hops.contains(route) <==> after.safe(answers, route) by {
-        assert(table.hops.contains(route) <==> table.safe(answers, route));
     }
 }
 

@@ -3,9 +3,10 @@ members = ["proofs"]
 
 [package]
 name = "root"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-license-file = "LICENSE"
+rust-version = "1.94"
+license = "MIT"
 keywords = ["routing", "network", "io-free"]
 categories = ["network-programming"]
 repository = "https://github.com/encodeous/root"
