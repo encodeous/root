@@ -7,7 +7,7 @@ use crate::network::*;
 use crate::rounds::*;
 use crate::settling::*;
 use root::model::*;
-use root::{OutgoingRequest, Policy, Route, Router, Update};
+use root::{Distance, OutgoingRequest, Policy, Route, Router, Update};
 use vstd::laws_cmp::obeys_cmp;
 use vstd::prelude::*;
 
@@ -111,7 +111,24 @@ pub open spec fn all_advertise<N, L, C>(
             0 <= i < told.len() && (#[trigger] told[i]).node == n
 }
 
-/// No updates arrive but those that are sent in this round. Any order will do.
+/// This update has a lower sequence number than the report that is there, and the other end still
+/// offers a route.
+pub open spec fn is_overtaken<N, L, C: Ord>(
+    network: Network<N, L, C>,
+    wiring: Wiring<N, L>,
+    at: End<N, L>,
+    update: Update<N, C>,
+) -> bool {
+    let Update { destination, distance } = update;
+    &&& distance matches Some(old) && network.routers[at.node].table(destination).is_late(
+        at.link,
+        old,
+    )
+    &&& exists|new: Distance<C>|
+        #[trigger] is_told(network, wiring, at, Update { destination, distance: Some(new) })
+}
+
+/// No updates arrive but those that are sent in this round and overtaken ones, in any order.
 pub open spec fn only_news<N, L, C: Ord>(
     wiring: Wiring<N, L>,
     destination: N,
@@ -123,12 +140,10 @@ pub open spec fn only_news<N, L, C: Ord>(
             link,
             update,
             ..
-        } && (update.destination == destination ==> is_told(
-            before,
-            wiring,
-            End { node: updates[i].node, link },
-            update,
-        )))
+        } && (update.destination == destination ==> {
+            let at = End { node: updates[i].node, link };
+            is_told(before, wiring, at, update) || is_overtaken(before, wiring, at, update)
+        }))
 }
 
 /// Every update that is sent in this round arrives.
@@ -147,8 +162,9 @@ pub open spec fn all_news<N, L, C: Ord>(
         ) ==> arrives_at(updates, at, update)
 }
 
-/// Every request that is sent in this round arrives, also where it is passed on to, and no other
-/// ones do. `heard` is the network when all updates have arrived.
+/// Every request that is sent in this round arrives, also where it is passed on to. Others may
+/// arrive as well, if some router asks for the same number in this round. `heard` is the network
+/// when all updates have arrived.
 pub open spec fn requests_travel<N, L, C: Ord>(
     wiring: Wiring<N, L>,
     destination: N,
@@ -171,7 +187,7 @@ pub open spec fn requests_travel<N, L, C: Ord>(
         } && (request.destination == destination ==> {
             &&& heard.routers[requests[i].node].passes_on(link, request) matches Some(next)
                 ==> request_arrives(wiring, requests, requests[i].node, next)
-            // Somebody has asked for this number.
+            // Some router asks for this number.
             &&& exists|n: N, sent: OutgoingRequest<N, L>|
                 before.routers.contains_key(n) && #[trigger] before.routers[n].asks(sent)
                     && sent.request.destination == destination && sent.request.sequence
@@ -386,11 +402,6 @@ pub open spec fn arrives<N, L, C: Ord>(
 
 // The conditions on a policy.
 
-/// The policy selects only what the router lets it. Every [`Router`](root::Router) sees to that.
-pub open spec fn any_policy<N, L, C: Ord>() -> Policies<N, L, C> {
-    |node: N| any_choice()
-}
-
 /// What `extend` answers for the reports of a table.
 pub open spec fn answers_of<L, C>(
     extend: spec_fn(L, C) -> Option<C>,
@@ -567,8 +578,9 @@ proof fn a_path_ends_there<N, L, C: Ord>(
 
 // The link to the code.
 
-/// What recovery needs of the caller's policy. `kept` is what stays true of it while the network
-/// stands still, for example its costs. `extend` is what it answers as long as this is so.
+/// What recovery needs of the caller's policy, for lists of routes without duplicates. `kept` is
+/// what stays true of it while the network stands still, for example its costs. `extend` is what it
+/// answers as long as this is so.
 #[verifier::prophetic]
 pub open spec fn is_steady<P: Policy>(
     kept: spec_fn(P) -> bool,
@@ -591,7 +603,8 @@ pub open spec fn is_steady<P: Policy>(
             P::select,
             (policy, &destination, current, routes),
             choice,
-        ) && routes@.len() > 0 ==> (choice matches Some(new) && new < routes@.len() && (
+        ) && routes@.len() > 0 && routes@.no_duplicates() ==> (choice matches Some(new) && new
+            < routes@.len() && (
         current matches Some(old) ==> old < routes@.len() ==> !less(
             routes@[old as int].cost,
             routes@[new as int].cost,
@@ -670,6 +683,7 @@ pub proof fn a_steady_policy_chooses_steadily<P: Policy>(
                 &&& answered(*asked, after, answers)
                 &&& forall|route: Route<P::Link, P::Cost>| #[trigger]
                     routes@.contains(route) <==> after.selectable(answers, route)
+                &&& routes@.no_duplicates()
                 &&& points_to(current, routes@, before.selected)
                 &&& call_ensures(P::select, (asked, &d, current, routes), choice)
                 &&& after.selected == match choice {

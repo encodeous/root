@@ -99,6 +99,7 @@ spec fn three_links(best: Option<Distance<u64>>, fourth: Distance<u64>) -> Table
         best_advertised: best,
         selected: Some(route(2, at(8), 10)),
         hops: Seq::empty(),
+        blocked: Seq::empty(),
     }
 }
 
@@ -139,11 +140,17 @@ proof fn the_sequence_number_comes_first() {
 proof fn a_better_route_that_the_past_forbids() {
     let table = Table {
         selected: Some(route(2, at(8), 30)),
+        blocked: seq![route(4, at(20), 21)],
         ..three_links(Some(at(10)), at(20))
     };
     let table = Table { reports: table.reports.insert(3, report(at(40))), ..table };
+    assert(table.is_blocked(three_answers(at(20)), table.blocked[0]));
     assert(table.needs(4, 8));
-    assert forall|sequence: u64| !#[trigger] table.needs(3, sequence) by {}
+    assert forall|answers: Answers<int, u64>, r: Route<int, u64>| r.link == 3 implies
+        !#[trigger] table.is_blocked(answers, r) by {}
+    // Nor would it help if the policy refused link 4.
+    let refused = three_answers(at(20)).insert(4, None);
+    assert(!table.is_blocked(refused, table.blocked[0]));
 }
 
 /// A policy that wants a route only for its own packets selects none. The routes are there
@@ -165,22 +172,40 @@ proof fn a_link_must_cost_something() {
     assert forall|r: Route<int, u64>| r.link == 3 implies !#[trigger] table.selectable(answers, r) by {}
 }
 
-/// A withdrawal doesn't lower the bar, so an old update that comes late can't be used.
-proof fn an_old_update_after_a_withdrawal(before: State<int, int, u64>)
+spec fn comes(distance: Option<Distance<u64>>) -> Event<int, int, u64> {
+    let update = Update { destination: 5int, distance };
+    Event::ReceiveUpdate { link: 4int, update, expires_at: 100 }
+}
+
+/// A withdrawal doesn't lower the bar. An older update that comes after it can't be used unless it
+/// beats everything that the router advertised.
+proof fn an_old_update_after_a_withdrawal(
+    before: Table<int, u64>,
+    withdrawn: Table<int, u64>,
+    after: Table<int, u64>,
+)
     requires
-        before.node != 5,
-        before.links.contains(4),
-        before.tables.contains_key(5),
-        before.tables[5].best_advertised == Some(at(9)),
+        before.best_advertised == Some(at(9)),
+        table_step(5, before, comes(None), withdrawn, any_choice()),
+        table_step(5, withdrawn, comes(Some(at(9))), after, any_choice()),
+    ensures
+        after.reports[4] == report(at(9)),
+        forall|i: int| 0 <= i < after.hops.len() ==> (#[trigger] after.hops[i]).link != 4,
 {
-    let update = Update { destination: 5int, distance: Some(at(9)) };
-    let late = Event::ReceiveUpdate { link: 4int, update, expires_at: 100 };
-    assert(before.table(5).next_reports(late)[4] == report(at(9)));
-    assert forall|after: Table<int, u64>| #[trigger]
-        table_step(5, before.table(5), late, after, any_choice()) implies !beats(
-        at(9),
-        after.best_advertised,
-    ) by {}
+    assert(is_consistent(after));
+    assert(forall|i: int|
+        0 <= i < after.hops.len() ==> after.hops.contains(#[trigger] after.hops[i]));
+}
+
+/// Without a withdrawal in between, a lower number changes nothing. The time stays as well.
+proof fn a_late_update_changes_no_report(before: Table<int, u64>)
+    requires
+        before.reports.contains_key(4),
+        before.reports[4] == report(at(9)),
+{
+    let old = Distance { sequence: 6, cost: 1u64 };
+    assert(before.next_reports(comes(Some(old))) == before.reports);
+    assert(before.next_reports(comes(Some(at(20))))[4] == report(at(20)));
 }
 
 /// After the loss of its only good route a router asks for the next number, and the
@@ -191,6 +216,7 @@ proof fn a_request_raises_the_number_by_one(asking: State<int, int, u64>, asked:
         asking.tables[5] == (Table {
             selected: None,
             reports: map![4int => report(at(20))],
+            blocked: seq![route(4, at(20), 21)],
             ..three_links(Some(at(9)), at(20))
         }),
         asked.node == 5,
@@ -198,6 +224,7 @@ proof fn a_request_raises_the_number_by_one(asking: State<int, int, u64>, asked:
         asked.sequence == 7,
 {
     let request = Request { destination: 5int, sequence: 8, forwards: asking.limits.request_forwards };
+    assert(asking.tables[5].blocked[0].link == 4);
     assert(asking.asks(OutgoingRequest { link: 4, request }));
     assert(asked.next_sequence(Event::ReceiveRequest { link: 1, request }) == 8);
     let greedy = Request { sequence: u64::MAX, ..request };
@@ -244,6 +271,7 @@ pub open spec fn one_route(link: int, from: Distance<u64>, cost: u64, best: Opti
         best_advertised: best,
         selected: Some(route(link, from, cost)),
         hops: seq![route(link, from, cost)],
+        blocked: Seq::empty(),
     }
 }
 

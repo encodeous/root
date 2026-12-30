@@ -49,6 +49,7 @@ spec fn a_promise() -> Table<int, u64> {
         best_advertised: Some(first(2)),
         selected: None,
         hops: Seq::empty(),
+        blocked: Seq::empty(),
     }
 }
 

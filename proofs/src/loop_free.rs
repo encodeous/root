@@ -5,7 +5,6 @@
 //! as good. So the best distances improve strictly along each hop.
 use crate::network::*;
 use crate::order::*;
-use root::lemmas::advertising_keeps_hops;
 use root::model::*;
 use root::{Distance, Policy, Router, Update};
 use vstd::laws_cmp::obeys_cmp;
@@ -261,6 +260,27 @@ proof fn walk_improves<N, L, C: Ord>(
     if i > 0 {
         walk_improves(network, wiring, d, path, i - 1);
     }
+}
+
+/// A new router is the start of a router in the network. The condition is what [`Router::new`]
+/// ensures.
+pub proof fn a_new_router_is_a_start<P: Policy>(
+    network: Network<P::Node, P::Link, P::Cost>,
+    wiring: Wiring<P::Node, P::Link>,
+    router: Router<P>,
+)
+    requires
+        router@ == started::<P::Node, P::Link, P::Cost>(
+            router@.node,
+            router@.zero,
+            router@.sequence,
+            router@.limits,
+        ),
+    ensures
+        next(network, wiring, with_start(network, router@)),
+{
+    let action = Action::Start { router: router@ };
+    assert(acts(network, wiring, action, with_start(network, router@)));
 }
 
 /// The contract of the code is an action of the network. So every network of routers whose

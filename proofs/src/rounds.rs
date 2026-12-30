@@ -3,7 +3,6 @@ use crate::loop_free::*;
 use crate::network::*;
 use crate::order::*;
 use crate::recovery::*;
-use root::lemmas::advertising_keeps_hops;
 use root::model::*;
 use root::{Distance, OutgoingRequest, Request, Route, Update};
 use vstd::laws_cmp::obeys_cmp;
@@ -363,19 +362,50 @@ pub(crate) proof fn part_one<N, L, C: Ord>(
     }
 }
 
-/// One of the turns is an update about `d` that comes to `n` over this link.
-pub(crate) open spec fn updated<N, L, C>(turns: Seq<Turn<N, L, C>>, d: N, n: N, l: L) -> bool {
-    exists|i: int|
-        0 <= i < turns.len() && #[trigger] turns[i].node == n && (
-        turns[i].event matches Event::ReceiveUpdate { link, update, .. } && link == l
-            && update.destination == d)
-}
-
-/// Every update about `d` that comes to `n` says this.
-pub(crate) open spec fn brings<N, L, C>(
+/// One of the turns brings `n` this news about `d` over this link.
+pub(crate) open spec fn updated<N, L, C>(
     turns: Seq<Turn<N, L, C>>,
     d: N,
     n: N,
+    news: spec_fn(L) -> Option<Distance<C>>,
+    l: L,
+) -> bool {
+    exists|i: int|
+        0 <= i < turns.len() && #[trigger] turns[i].node == n && (
+        turns[i].event matches Event::ReceiveUpdate { link, update, .. } && link == l
+            && update.destination == d && update.distance == news(l))
+}
+
+/// No news has a lower number than the report that it replaces.
+pub(crate) open spec fn in_order<L, C: Ord>(
+    table: Table<L, C>,
+    news: spec_fn(L) -> Option<Distance<C>>,
+) -> bool {
+    forall|l: L| #[trigger]
+        news(l) is Some && report(table, l) is Some ==> report(table, l).unwrap().sequence <= news(
+            l,
+        ).unwrap().sequence
+}
+
+/// This is the news over a link, or older than the report at the start.
+pub(crate) open spec fn is_news_or_late<L, C: Ord>(
+    start: Table<L, C>,
+    news: spec_fn(L) -> Option<Distance<C>>,
+    l: L,
+    distance: Option<Distance<C>>,
+) -> bool {
+    distance == news(l) || {
+        &&& news(l) is Some
+        &&& distance matches Some(old) && start.is_late(l, old)
+    }
+}
+
+/// Every update about `d` that comes to `n` says this, or is too late for it.
+pub(crate) open spec fn brings<N, L, C: Ord>(
+    turns: Seq<Turn<N, L, C>>,
+    d: N,
+    n: N,
+    start: Table<L, C>,
     news: spec_fn(L) -> Option<Distance<C>>,
 ) -> bool {
     forall|i: int|
@@ -383,7 +413,12 @@ pub(crate) open spec fn brings<N, L, C>(
             link,
             update,
             ..
-        } && (turns[i].node == n && update.destination == d ==> update.distance == news(link)))
+        } && (turns[i].node == n && update.destination == d ==> is_news_or_late(
+            start,
+            news,
+            link,
+            update.distance,
+        )))
 }
 
 /// Updates replace the reports, and nothing else.
@@ -404,7 +439,8 @@ proof fn part_two<N, L, C: Ord>(
         has(before, n),
         has(before, d),
         n != d,
-        brings(turns, d, n, news),
+        brings(turns, d, n, table(before, d, n), news),
+        in_order(table(before, d, n), news),
     ensures
         after.routers[n].sequence == before.routers[n].sequence,
         ({
@@ -413,7 +449,7 @@ proof fn part_two<N, L, C: Ord>(
             &&& forall|l: L|
                 {
                     &&& #[trigger] report(new, l) == report(old, l) || report(new, l) == news(l)
-                    &&& updated(turns, d, n, l) && before.routers[n].links.contains(l) ==> {
+                    &&& updated(turns, d, n, news, l) && before.routers[n].links.contains(l) ==> {
                         &&& report(new, l) is None || report(new, l) == news(l)
                         &&& before.routers[n].limits.destinations + 1 >= before.routers.len()
                             ==> report(new, l) == news(l)
@@ -422,7 +458,10 @@ proof fn part_two<N, L, C: Ord>(
             &&& (exists|last: Table<L, C>| #[trigger] policies(n)(d, last, new)) || (new == old
                 && forall|l: L|
                 #![trigger report(new, l)]
-                updated(turns, d, n, l) && before.routers[n].links.contains(l) ==> report(new, l) is None)
+                updated(turns, d, n, news, l) && before.routers[n].links.contains(l) ==> report(
+                    new,
+                    l,
+                ) is None)
         }),
     decreases turns.len(),
 {
@@ -442,7 +481,7 @@ proof fn part_two<N, L, C: Ord>(
             {
                 &&& #[trigger] report(new, l) == report(table(before, d, n), l) || report(new, l)
                     == news(l)
-                &&& updated(turns, d, n, l) && before.routers[n].links.contains(l) ==> {
+                &&& updated(turns, d, n, news, l) && before.routers[n].links.contains(l) ==> {
                     &&& report(new, l) is None || report(new, l) == news(l)
                     &&& before.routers[n].limits.destinations + 1 >= before.routers.len() ==> report(
                         new,
@@ -451,11 +490,11 @@ proof fn part_two<N, L, C: Ord>(
                 }
             } by {
             assert(report(mid, l) == report(mid, l));
-            if updated(turns, d, n, l) && !updated(rest, d, n, l) {
+            if updated(turns, d, n, news, l) && !updated(rest, d, n, news, l) {
                 let i = choose|i: int|
                     0 <= i < turns.len() && #[trigger] turns[i].node == n && (
                     turns[i].event matches Event::ReceiveUpdate { link, update, .. } && link == l
-                        && update.destination == d);
+                        && update.destination == d && update.distance == news(l));
                 assert(i < rest.len() ==> rest[i].node == n);
                 assert(i == turns.len() - 1);
             }
@@ -467,15 +506,15 @@ proof fn part_two<N, L, C: Ord>(
             assert(new == mid);
             assert forall|l: L|
                 #![trigger report(new, l)]
-                updated(turns, d, n, l) && before.routers[n].links.contains(l) implies report(
+                updated(turns, d, n, news, l) && before.routers[n].links.contains(l) implies report(
                 new,
                 l,
             ) is None by {
-                if !updated(rest, d, n, l) {
+                if !updated(rest, d, n, news, l) {
                     let i = choose|i: int|
                         0 <= i < turns.len() && #[trigger] turns[i].node == n && (
                         turns[i].event matches Event::ReceiveUpdate { link, update, .. } && link == l
-                            && update.destination == d);
+                            && update.destination == d && update.distance == news(l));
                     assert(i < rest.len() ==> rest[i].node == n);
                     assert(!middle.routers[n].tables.contains_key(d));
                 }
@@ -544,7 +583,6 @@ proof fn one_update_keeps<N, L, C: Ord>(
     after: Table<L, C>,
     news: spec_fn(L) -> Option<Distance<C>>,
     once: Distance<C>,
-    l: L,
 )
     requires
         obeys_cmp::<C>(),
@@ -555,8 +593,7 @@ proof fn one_update_keeps<N, L, C: Ord>(
         before.best_advertised == start.best_advertised,
         after.best_advertised == before.best_advertised,
         forall|k: L| #[trigger] report(before, k) == report(start, k) || report(before, k) == news(k),
-        forall|k: L| k != l ==> #[trigger] report(after, k) == report(before, k),
-        report(after, l) == news(l),
+        forall|k: L| #[trigger] report(after, k) == report(before, k) || report(after, k) == news(k),
         chooses_steadily(extend, before, after),
     ensures
         settled(extend, after),
@@ -615,7 +652,8 @@ proof fn part_two_keeps<N, L, C: Ord>(
         has(before, n),
         has(before, d),
         n != d,
-        brings(turns, d, n, news),
+        brings(turns, d, n, table(before, d, n), news),
+        in_order(table(before, d, n), news),
         steady(policies(n), extend),
         settled(extend, table(before, d, n)),
         still(table(before, d, n).offer(), once),
@@ -638,10 +676,9 @@ proof fn part_two_keeps<N, L, C: Ord>(
         assert(last == turns.last());
         let (start, mid, new) = (table(before, d, n), table(middle, d, n), table(after, d, n));
         if last.node == n && middle.routers[n].touches(last.event, d) && still(mid.offer(), once) {
-            let link = last.event->ReceiveUpdate_link;
             assert(middle.routers[n].tables.contains_key(d));
             assert(policies(n)(d, mid, new));
-            one_update_keeps::<N, L, C>(extend, start, mid, new, news, once, link);
+            one_update_keeps::<N, L, C>(extend, start, mid, new, news, once);
         }
     }
 }
@@ -922,6 +959,30 @@ pub(crate) proof fn parts<N, L, C: Ord>(
     Parts { told, said, updates, heard, requests }
 }
 
+/// A router stands by what it advertised, so it never offers a lower number over the same link.
+proof fn news_is_in_order<N, L, C: Ord>(network: Network<N, L, C>, wiring: Wiring<N, L>, d: N, n: N)
+    requires
+        sound(network, wiring),
+        joined(network, wiring),
+        has(network, n),
+        has(network, d),
+    ensures
+        in_order(table(network, d, n), news(wiring, network, d, n)),
+{
+    let (table, news) = (table(network, d, n), news(wiring, network, d, n));
+    assert forall|l: L| #[trigger] news(l) is Some && report(table, l) is Some implies report(
+        table,
+        l,
+    ).unwrap().sequence <= news(l).unwrap().sequence by {
+        let from = wiring(End { node: n, link: l });
+        let (m, distance) = (from.node, report(table, l).unwrap());
+        assert(network.routers[n].links.contains(l));
+        assert(network.sent.contains(Sent { from, destination: d, distance }));
+        assert(!network.retired.contains(End { node: m, link: from.link }));
+        assert(is_consistent(network.routers[m].table(d)));
+    }
+}
+
 /// The updates of a round bring the offers of the neighbours.
 proof fn news_are_brought<N, L, C: Ord>(
     wiring: Wiring<N, L>,
@@ -932,19 +993,25 @@ proof fn news_are_brought<N, L, C: Ord>(
 )
     requires
         sound(before, wiring),
+        joined(before, wiring),
+        has(before, n),
+        has(before, d),
         only_news(wiring, d, before, updates),
         n != d,
     ensures
-        brings(updates, d, n, news(wiring, before, d, n)),
+        brings(updates, d, n, table(before, d, n), news(wiring, before, d, n)),
+        in_order(table(before, d, n), news(wiring, before, d, n)),
 {
+    news_is_in_order(before, wiring, d, n);
+    let (start, news) = (table(before, d, n), news(wiring, before, d, n));
     assert forall|i: int| 0 <= i < updates.len() implies ((
     #[trigger] updates[i]).event matches Event::ReceiveUpdate { link, update, .. } && (
-    updates[i].node == n && update.destination == d ==> update.distance == news(
-        wiring,
-        before,
-        d,
-        n,
-    )(link))) by {
+    updates[i].node == n && update.destination == d ==> is_news_or_late(
+        start,
+        news,
+        link,
+        update.distance,
+    ))) by {
         let m = other(wiring, n, updates[i].event->ReceiveUpdate_link);
         assert(has(before, m) ==> before.routers[m].node == m);
     }
@@ -1075,7 +1142,7 @@ proof fn table_after<N, L, C: Ord>(
     let (old, new) = (table(p.said, d, n), table(after, d, n));
     assert forall|l: L| before.routers[n].links.contains(l) && (report(old, l) is Some || news(
         l,
-    ) is Some) implies #[trigger] updated(p.updates, d, n, l) by {
+    ) is Some) implies #[trigger] updated(p.updates, d, n, news, l) by {
         assert(report(table(before, d, n), l) == report(old, l));
         silence_means_none(before, wiring, d, n, l);
         let (at, update) = (End { node: n, link: l }, Update { destination: d, distance: news(l) });
@@ -1087,13 +1154,13 @@ proof fn table_after<N, L, C: Ord>(
     ) == news(l) by {
         assert(after.routers[n].table(d).reports.contains_key(l));
         assert(has(after, n));
-        assert(updated(p.updates, d, n, l) || !updated(p.updates, d, n, l));
+        assert(updated(p.updates, d, n, news, l) || !updated(p.updates, d, n, news, l));
     }
     if !(exists|last: Table<L, C>| #[trigger] policies(n)(d, last, new)) {
         assert forall|l: L| !new.reports.contains_key(l) by {
             if new.reports.contains_key(l) {
                 assert(report(new, l) is Some);
-                assert(updated(p.updates, d, n, l));
+                assert(updated(p.updates, d, n, news, l));
             }
         }
         assert(new.reports =~= Map::empty());
@@ -1166,6 +1233,39 @@ pub(crate) open spec fn promised<N, L, C: Ord>(network: Network<N, L, C>, d: N, 
     Distance<C>,
 > {
     table(network, d, n).best_advertised
+}
+
+/// A request goes on over a hop, never back, and over the selected one unless it came from there.
+pub(crate) proof fn a_request_goes_on<N, L, C: Ord>(
+    router: State<N, L, C>,
+    from: L,
+    request: Request<N>,
+)
+    requires
+        is_consistent(router.table(request.destination)),
+    ensures
+        router.passes_on(from, request) matches Some(next) ==> next.link != from && router.table(
+            request.destination,
+        ).reports.contains_key(next.link),
+        router.passes_on(from, request) is None ==> (router.table(
+            request.destination,
+        ).selected matches Some(route) ==> route.link == from || !router.links.contains(from)
+            || request.destination == router.node || route.sequence >= request.sequence
+            || request.forwards == 0),
+{
+    let t = router.table(request.destination);
+    let keep = |hop: Route<L, C>| hop.link != from;
+    let others = t.hops.filter(keep);
+    if others.len() > 0 {
+        assert(others.contains(others[0]));
+        t.hops.lemma_filter_contains_rev(keep, others[0]);
+    }
+    if let Some(route) = t.selected {
+        assert(t.hops.contains(route));
+        if route.link != from {
+            t.hops.lemma_filter_contains(keep, t.hops.index_of(route));
+        }
+    }
 }
 
 /// Every selected route leads to a router that has one as well, or to the destination.
@@ -1268,6 +1368,7 @@ proof fn a_request_travels<N, L, C: Ord>(
             assert(request.forwards > 0);
             let passed = Request { forwards: (request.forwards - 1) as u32, ..request };
             let sent = OutgoingRequest { link: route.link, request: passed };
+            a_request_goes_on(router, at.link, request);
             assert(router.passes_on(at.link, request) == Some(sent));
             assert(request_arrives(wiring, p.requests, z, sent));
             assert(wiring(next) == end);

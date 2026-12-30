@@ -13,11 +13,12 @@ users of [Verus](https://github.com/verus-lang/verus). This crate has no running
 
 `loop_free` allows any policies, restarts, and updates that are lost, repeated, late or out of
 order. The other two hold once the network stands still, `withdrawal` again for any policies. In a
-round, every router advertises, then all updates arrive, then all requests.
+round, every router advertises, then all updates arrive, then all requests. Late updates with a lower
+sequence number may arrive too, as long as the neighbour still offers a route.
 
-`a_call_is_an_action` and `a_call_is_a_turn` connect these results to calls of the real `Router`.
-`rounds_can_happen` shows that rounds are possible in every network with intact links, if each
-policy always has an answer.
+`a_new_router_is_a_start`, `a_call_is_an_action` and `a_call_is_a_turn` connect these results to the
+real `Router`. `rounds_can_happen` shows that rounds are possible in every network with intact links,
+if each policy has an answer for every table whose routes fit in a slice.
 
 ## Why it works
 
@@ -30,22 +31,31 @@ return to its start.
 
 | Condition | Meaning | Needed for |
 | --- | --- | --- |
-| `lawful_types` | `Ord`, `Eq` and `Clone` behave as usual | all |
-| `genuine` | distances come from the other end of the link | all |
+| `lawful_types` | `Ord`, `Eq` and `Clone` behave as usual, and values don't change | all |
+| one type `C` | all routers order costs the same way | all |
+| `Wiring` | a link name always leads to the same end | all |
+| `genuine` | distances were advertised by the other end, over this link | all |
 | `fresh` | link names are not reused after a restart | all |
 | `admitted` | packets from unknown links are refused | all |
-| `round`, `joined` | messages arrive, routes don't expire, links have both ends | `withdrawal`, `recovery` |
-| `steady` | the policy selects a route if it can, and never a more expensive one | `recovery` |
-| `usable` | each link on the path has a cost and makes the route more expensive | `recovery` |
+| `round` | all updates and requests arrive, and nothing expires, restarts or changes | `withdrawal`, `recovery` |
+| `joined` | both ends have each link | `withdrawal`, `recovery` |
+| `steady` | the policy selects a route if it can, and never switches to a more expensive one | `recovery` |
+| `keeps_order` | over the same link, a cheaper report gives no more expensive route | `recovery` |
+| `usable` | each link on the path has a cost, and a higher one, for every route that may arrive | `recovery` |
 | `number_is_kept` | a destination restarts with a sequence number at least as high | `recovery` |
+| `sequence + moments.len()` | sequence numbers don't run out | `recovery` |
 | `limits_suffice` | room for `n - 1` destinations and `n - 2` request forwards | `recovery` |
+
+`n` counts every router that ever started, also those that are gone.
 
 The proofs also rely on Verus, Z3, the Rust compiler and the specifications in `vstd`.
 
 ## Not covered
 
 - Packets already on their way while routes change
-- Recovery while messages are still being lost, or when requests overtake updates
+- Recovery while messages are still being lost or reports expire, or when requests overtake updates
+- Recovery with late updates of the same sequence number, or ones that overtake a withdrawal
+- Whether a policy returns an answer, or panics
 - Whether the selected path is the cheapest
 - `lawful_types` for tuple costs, because `vstd` does not specify `Clone` for tuples
 

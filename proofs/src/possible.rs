@@ -1,4 +1,5 @@
-//! Rounds can happen: the conditions of recovery ask for nothing that a network can't do.
+//! Rounds can happen: the conditions of recovery ask for nothing that a network can't do, if each
+//! policy gives an answer for every table whose routes fit in a slice.
 use crate::network::*;
 use crate::recovery::*;
 use crate::rounds::*;
@@ -9,23 +10,29 @@ use vstd::prelude::*;
 
 verus! {
 
-/// The policy has a choice, whatever the reports are.
+/// The policy has an answer, whatever the reports are.
 pub open spec fn always_chooses<N, L, C: Ord>(
     choice: spec_fn(N, Table<L, C>, Table<L, C>) -> bool,
 ) -> bool {
     forall|d: N, before: Table<L, C>, now: Table<L, C>| #[trigger] can_choose(choice, d, before, now)
 }
 
-/// There is a selection and hops for the reports and the promise in `now`.
+/// There is an answer for the reports and the promise in `now`, if their routes fit in a slice.
 pub open spec fn can_choose<N, L, C: Ord>(
     choice: spec_fn(N, Table<L, C>, Table<L, C>) -> bool,
     d: N,
     before: Table<L, C>,
     now: Table<L, C>,
 ) -> bool {
-    exists|after: Table<L, C>| #[trigger]
+    now.reports.len() <= usize::MAX ==> exists|after: Table<L, C>| #[trigger]
         choice(d, before, after) && after.reports == now.reports && after.best_advertised
             == now.best_advertised
+}
+
+/// No router has more links than a slice can hold.
+pub open spec fn links_fit<N, L, C>(network: Network<N, L, C>) -> bool {
+    forall|n: N| #[trigger]
+        network.routers.contains_key(n) ==> network.routers[n].links.len() <= usize::MAX
 }
 
 /// All that a steady policy may do, if `extend` keeps the order.
@@ -35,6 +42,39 @@ pub open spec fn any_steady<N, L, C: Ord>(extend: spec_fn(L, C) -> Option<C>) ->
     Table<L, C>,
 ) -> bool {
     |destination, before, after| chooses_steadily(extend, before, after)
+}
+
+/// The routes over these links.
+proof fn list_of<L, C>(links: Set<L>, route_at: spec_fn(L) -> Route<L, C>) -> (list: Seq<
+    Route<L, C>,
+>)
+    requires
+        forall|l: L| (#[trigger] route_at(l)).link == l,
+    ensures
+        list.no_duplicates(),
+        forall|route: Route<L, C>| #[trigger]
+            list.contains(route) <==> links.contains(route.link) && route == route_at(route.link),
+{
+    let names = links.to_seq();
+    let list = names.map_values(route_at);
+    links.lemma_to_seq_to_set_id();
+    links.lemma_to_seq_no_duplicates();
+    names.to_set_ensures();
+    assert forall|route: Route<L, C>| #[trigger] list.contains(route) <==> links.contains(
+        route.link,
+    ) && route == route_at(route.link) by {
+        if list.contains(route) {
+            assert(names.contains(names[list.index_of(route)]));
+        }
+        if links.contains(route.link) && route == route_at(route.link) {
+            assert(names.contains(route.link));
+            assert(list[names.index_of(route.link)] == route);
+        }
+    }
+    assert forall|i: int, j: int| 0 <= i < j < list.len() implies list[i] != list[j] by {
+        assert(list[i].link == names[i] && list[j].link == names[j]);
+    }
+    list
 }
 
 /// There always is something that it may do: keep the current route, or take any.
@@ -69,35 +109,13 @@ pub proof fn steady_can_choose<N, L, C: Ord>(
         None
     };
     let chosen = Table { selected, ..now };
-    let links = now.reports.dom().filter(
-        |l: L| fits(l) && beats(reported(route_at(l)), chosen.offer()),
-    );
-    let list = links.to_seq();
-    let hops = list.map_values(route_at);
-    let after = Table { hops, ..chosen };
-    links.lemma_to_seq_to_set_id();
-    links.lemma_to_seq_no_duplicates();
-    list.to_set_ensures();
-    assert forall|route: Route<L, C>| #[trigger] hops.contains(route) <==> after.safe(answers, route) by {
-        if hops.contains(route) {
-            let i = hops.index_of(route);
-            assert(list.contains(list[i]));
-            assert(links.contains(list[i]));
-        }
-        if after.safe(answers, route) {
-            assert(route == route_at(route.link));
-            assert(now.selectable(answers, route));
-            assert(links.contains(route.link));
-            assert(list.contains(route.link));
-            let i = list.index_of(route.link);
-            assert(hops[i] == route);
-        }
-    }
-    assert(hops.no_duplicates()) by {
-        assert forall|i: int, j: int| 0 <= i < j < hops.len() implies hops[i] != hops[j] by {
-            assert(hops[i].link == list[i] && hops[j].link == list[j]);
-        }
-    }
+    let links = now.reports.dom();
+    let hops = list_of(links.filter(|l: L| chosen.safe(answers, route_at(l))), route_at);
+    let blocked = list_of(links.filter(|l: L| chosen.is_blocked(answers, route_at(l))), route_at);
+    let after = Table { hops, blocked, ..chosen };
+    assert forall|route: Route<L, C>| chosen.extended(answers, route) implies #[trigger] route_at(
+        route.link,
+    ) == route by {}
     assert(answers_of(extend, after.reports) == answers);
     assert forall|route: Route<L, C>| #[trigger] after.selectable(answers, route) implies {
         &&& after.selected is Some
@@ -134,6 +152,8 @@ proof fn a_turn_can_happen<N, L, C: Ord>(
     turn: Turn<N, L, C>,
 ) -> (after: Network<N, L, C>)
     requires
+        sound(before, wiring),
+        links_fit(before),
         may_come(before, wiring, turn),
         always_chooses(policies(turn.node)),
         forall|d: N, old: Table<L, C>, new: Table<L, C>| #[trigger]
@@ -144,8 +164,19 @@ proof fn a_turn_can_happen<N, L, C: Ord>(
     let Turn { node, event } = turn;
     let old = before.routers[node];
     let choice = policies(node);
-    let next = |d: N| choose|t: Table<L, C>| table_step(d, old.table(d), event, t, choice);
-    assert forall|d: N| table_step(d, old.table(d), event, #[trigger] next(d), choice) by {
+    let next = |d: N|
+        if old.touches(event, d) {
+            choose|t: Table<L, C>| table_step(d, old.table(d), event, t, choice)
+        } else {
+            old.table(d)
+        };
+    assert forall|d: N| old.touches(event, d) implies table_step(
+        d,
+        old.table(d),
+        event,
+        #[trigger] next(d),
+        choice,
+    ) by {
         let now = Table {
             reports: old.table(d).next_reports(event),
             best_advertised: if event is Advertise {
@@ -156,6 +187,8 @@ proof fn a_turn_can_happen<N, L, C: Ord>(
             ..old.table(d)
         };
         if old.table(d).reconsiders(event) {
+            assert(now.reports.dom().subset_of(old.links));
+            vstd::set_lib::lemma_len_subset(now.reports.dom(), old.links);
             assert(can_choose(choice, d, old.table(d), now));
             let after = choose|after: Table<L, C>| #[trigger]
                 choice(d, old.table(d), after) && after.reports == now.reports
@@ -170,21 +203,26 @@ proof fn a_turn_can_happen<N, L, C: Ord>(
             old.tables.dom().insert(update.destination),
         _ => old.tables.dom(),
     };
-    let tables = Map::new(
-        known,
-        |d: N|
-            if old.touches(event, d) {
-                next(d)
-            } else {
-                old.tables[d]
-            },
-    );
+    let tables = Map::new(known.filter(|d: N| next(d).is_remembered()), next);
     let new = State {
         links: old.next_links(event),
         sequence: old.next_sequence(event),
         tables,
         ..old
     };
+    assert forall|d: N| #[trigger] new.table(d) == next(d) by {
+        if !next(d).is_remembered() {
+            assert(is_consistent(old.table(d)));
+            assert(old.touches(event, d) ==> next(d) == old.table(d) || choice(
+                d,
+                old.table(d),
+                next(d),
+            ));
+            assert(is_consistent(next(d)));
+            forgetting_loses_nothing(next(d), choose|answers: Answers<L, C>| #[trigger]
+                next(d).consistent(answers));
+        }
+    }
     assert(step(old, event, new, choice));
     assert(step(old, event, new, any_choice()));
     let after = with_turn(before, node, event, new);
@@ -200,8 +238,11 @@ proof fn turns_can_happen<N, L, C: Ord>(
     turns: Seq<Turn<N, L, C>>,
 ) -> (after: Network<N, L, C>)
     requires
+        obeys_cmp::<C>(),
+        sound(before, wiring),
         forall|i: int| 0 <= i < turns.len() ==> may_come(before, wiring, #[trigger] turns[i]),
         all_can_choose(policies),
+        links_fit(before),
     ensures
         plays(wiring, policies, before, turns, after),
         after.routers.dom() == before.routers.dom(),
@@ -216,6 +257,8 @@ proof fn turns_can_happen<N, L, C: Ord>(
         assert(forall|i: int| 0 <= i < rest.len() ==> #[trigger] rest[i] == turns[i]);
         let middle = turns_can_happen(wiring, policies, before, rest);
         let last = turns[turns.len() - 1];
+        plays_calmly(wiring, policies, before, rest, middle, last.node);
+        assert(forall|n: N| #[trigger] middle.routers.contains_key(n) ==> has(before, n));
         assert(may_come(middle, wiring, last));
         assert(always_chooses(policies(last.node)));
         let after = a_turn_can_happen(wiring, policies, middle, last);
@@ -405,7 +448,7 @@ proof fn a_way_is_whole<N, L, C: Ord>(
         let d = sent.request.destination;
         let t = heard.routers[at.node].table(d);
         assert(is_consistent(t));
-        assert(t.reports.contains_key(next.link));
+        a_request_goes_on(heard.routers[at.node], at.link, sent.request);
         a_way_is_whole(wiring, heard, at.node, next, (more - 1) as nat);
         let rest = way_of(wiring, heard, at.node, next, (more - 1) as nat);
         assert(way =~= seq![way[0]] + rest);
@@ -584,33 +627,16 @@ proof fn arrives_in_both<N, L, C: Ord>(
     }
 }
 
-/// The conditions of recovery can be met: from any moment of any run, a round can follow, and
-/// after it another one.
-pub proof fn a_round_can_happen<N, L, C: Ord>(
-    wiring: Wiring<N, L>,
-    policies: Policies<N, L, C>,
-    d: N,
-    history: Seq<Network<N, L, C>>,
-) -> (after: Network<N, L, C>)
-    requires
-        obeys_cmp::<C>(),
-        is_run(wiring, history),
-        joined(history.last(), wiring),
-        all_can_choose(policies),
-    ensures
-        round(wiring, policies, d, history.last(), after),
-{
-    history_is_sound(wiring, history, d, history.len() - 1);
-    one_more_round(wiring, policies, d, history.last())
-}
-
 proof fn all_can_advertise<N, L, C: Ord>(
     wiring: Wiring<N, L>,
     policies: Policies<N, L, C>,
     before: Network<N, L, C>,
 ) -> (r: (Seq<Turn<N, L, C>>, Network<N, L, C>))
     requires
+        obeys_cmp::<C>(),
+        sound(before, wiring),
         all_can_choose(policies),
+        links_fit(before),
     ensures
         all_advertise(before, r.0),
         plays(wiring, policies, before, r.0, r.1),
@@ -652,6 +678,8 @@ proof fn all_can_hear<N, L, C: Ord>(
         obeys_cmp::<C>(),
         sound(before, wiring),
         all_can_choose(policies),
+        sound(said, wiring),
+        links_fit(said),
         all_advertise(before, told),
         plays(wiring, policies, before, told, said),
         said.routers.dom() == before.routers.dom(),
@@ -725,10 +753,12 @@ proof fn all_can_ask<N, L, C: Ord>(
     heard: Network<N, L, C>,
 ) -> (r: (Seq<Turn<N, L, C>>, Network<N, L, C>))
     requires
+        obeys_cmp::<C>(),
         sound(before, wiring),
         sound(heard, wiring),
         joined(heard, wiring),
         all_can_choose(policies),
+        links_fit(heard),
         heard.routers.dom() == before.routers.dom(),
         forall|n: N| #[trigger] has(before, n) ==> same_frame(before.routers[n], heard.routers[n]),
     ensures
@@ -751,7 +781,11 @@ proof fn all_can_ask<N, L, C: Ord>(
         n,
         sent,
     ) by {
-        assert(before.routers[n].table(d).reports.contains_key(sent.link));
+        let t = before.routers[n].table(d);
+        assert(is_consistent(t));
+        assert(forall|i: int|
+            0 <= i < t.blocked.len() ==> t.blocked.contains(#[trigger] t.blocked[i]));
+        assert(t.reports.contains_key(sent.link));
         assert(ends.contains(End { node: n, link: sent.link }));
     }
     assert forall|i: int| 0 <= i < requests.len() implies may_come(
@@ -775,14 +809,17 @@ proof fn one_more_round<N, L, C: Ord>(
         sound(before, wiring),
         joined(before, wiring),
         all_can_choose(policies),
+        links_fit(before),
     ensures
         round(wiring, policies, d, before, after),
         sound(after, wiring),
         joined(after, wiring),
+        links_fit(after),
 {
     hide(requests_travel);
     let (told, said) = all_can_advertise(wiring, policies, before);
     plays_calmly(wiring, policies, before, told, said, d);
+    stay_joined(wiring, before, said);
     let (updates, heard) = all_can_hear(wiring, policies, d, before, told, said);
     plays_calmly(wiring, policies, said, updates, heard, d);
     assert forall|n: N| #[trigger] has(before, n) implies same_frame(
@@ -809,7 +846,9 @@ proof fn stay_joined<N, L, C: Ord>(
         forall|n: N| #[trigger] has(before, n) ==> same_frame(before.routers[n], after.routers[n]),
     ensures
         joined(after, wiring),
+        links_fit(before) ==> links_fit(after),
 {
+    assert(forall|n: N| #[trigger] after.routers.contains_key(n) ==> has(before, n));
     assert forall|n: N, l: L| #[trigger]
         after.routers.contains_key(n) && #[trigger] after.routers[n].links.contains(l) implies {
         let end = End { node: n, link: l };
@@ -821,7 +860,7 @@ proof fn stay_joined<N, L, C: Ord>(
     }
 }
 
-/// As many rounds as one likes.
+/// After any run in which both ends of each link have it, as many rounds as one likes can follow.
 pub proof fn rounds_can_happen<N, L, C: Ord>(
     wiring: Wiring<N, L>,
     policies: Policies<N, L, C>,
@@ -834,6 +873,7 @@ pub proof fn rounds_can_happen<N, L, C: Ord>(
         is_run(wiring, history),
         joined(history.last(), wiring),
         all_can_choose(policies),
+        links_fit(history.last()),
     ensures
         stands_still(wiring, policies, d, history, moments),
         moments.len() == count + 1,
@@ -854,11 +894,13 @@ proof fn more_rounds<N, L, C: Ord>(
         sound(start, wiring),
         joined(start, wiring),
         all_can_choose(policies),
+        links_fit(start),
     ensures
         moments.len() == count + 1,
         moments[0] == start,
         sound(moments.last(), wiring),
         joined(moments.last(), wiring),
+        links_fit(moments.last()),
         forall|k: int|
             0 <= k < moments.len() - 1 ==> round(
                 wiring,

@@ -739,7 +739,7 @@ proof fn a_promise_waits<N, L, C: Ord>(
     }
 }
 
-/// With a usable report that beats the promise there is a route.
+/// With a usable report that beats the promise there is a route. With any other the link is blocked.
 proof fn a_good_report_is_used<N, L, C: Ord>(
     wiring: Wiring<N, L>,
     policies: Policies<N, L, C>,
@@ -764,6 +764,12 @@ proof fn a_good_report_is_used<N, L, C: Ord>(
             offer(moments[t - 1], d, other(wiring, n, l)).unwrap(),
             promised(moments[t], d, n),
         ) ==> offer(moments[t], d, n) is Some,
+        offer(moments[t], d, n) is Some || exists|i: int|
+            0 <= i < table(moments[t], d, n).blocked.len() && (#[trigger] table(
+                moments[t],
+                d,
+                n,
+            ).blocked[i]).link == l,
 {
     let m = other(wiring, n, l);
     let from = offer(moments[t - 1], d, m).unwrap();
@@ -785,6 +791,10 @@ proof fn a_good_report_is_used<N, L, C: Ord>(
     assert(answers[l] == Some(sum));
     if beats(from, promised(moments[t], d, n)) {
         assert(table.selectable(answers, route));
+    } else if table.offer() is None {
+        assert(table.is_blocked(answers, route));
+        assert(table.blocked.contains(route));
+        assert(table.blocked[table.blocked.index_of(route)].link == l);
     }
 }
 

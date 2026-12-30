@@ -11,8 +11,8 @@ pub struct End<N, L> {
     pub link: L,
 }
 
-/// Where the other end of each link is. It never changes, so a link that is connected anew
-/// to something else needs a new name.
+/// Where the other end of each link is. It never changes, so a link that leads elsewhere needs a
+/// new name.
 pub type Wiring<N, L> = spec_fn(End<N, L>) -> End<N, L>;
 
 /// A distance that a router advertised over a link.
